@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""
+gpu-scheduler — manage the GPU scheduler daemon.
+
+Commands
+--------
+  init   --gpus 0,1,2  [--warmup-gb N] [--poll N]
+      Create ~/.gpu-scheduler/ and write config.json.
+
+  start  [--foreground]
+      Start the dispatcher daemon (background by default).
+
+  stop
+      Send SIGTERM to the running dispatcher.
+
+  restart
+      stop + start.
+
+  status
+      Short summary: dispatcher state, GPU states, queue depth.
+
+  logs   [TASK_ID]
+      Print the dispatcher log, or a task's stdout/stderr log.
+
+  clear-queue
+      Delete all pending tasks from the queue.
+
+  kill-gpu  GPU_INDEX
+      Kill any running task on that GPU (re-enqueuing it) and remove the
+      GPU from the managed list.
+
+  add-gpu  GPU_INDEX
+      Add a GPU to the managed list.
+
+  nuke  [--yes]
+      Kill all running tasks, clear the queue, and stop the dispatcher.
+"""
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ── Bootstrap: find the library ───────────────────────────────────────────────
+_LIB = Path.home() / ".gpu-scheduler" / "lib"
+sys.path.insert(0, str(_LIB))
+
+from common import (
+    SCHEDULER_HOME, QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
+    LIB_DIR, CONFIG_FILE, PID_FILE, DISPATCHER_LOG, ALL_DIRS,
+    DEFAULT_CONFIG, DISPATCHER_STOP_TIMEOUT, load_config, save_config, validate_config,
+    is_dispatcher_running, read_dispatcher_pid,
+    list_tasks, sorted_queue, write_task,
+    colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET, die,
+)
+
+# ── init ──────────────────────────────────────────────────────────────────────
+
+def cmd_init(args) -> None:
+    if not args.gpus:
+        die("--gpus is required. Example: gpu-scheduler init --gpus 0,1,2")
+
+    try:
+        gpu_indices = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
+    except ValueError:
+        die("--gpus must be a comma-separated list of integers.")
+
+    if not gpu_indices:
+        die("--gpus list is empty.")
+
+    # Create directories
+    SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
+    for d in ALL_DIRS:
+        d.mkdir(parents=True, exist_ok=True)
+
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["gpu_indices"] = gpu_indices
+    if args.warmup_gb is not None:
+        cfg["warmup_gb"] = float(args.warmup_gb)
+    if args.poll is not None:
+        cfg["poll_interval"] = float(args.poll)
+    if args.tasks_per_gpu is not None:
+        cfg["tasks_per_gpu"] = int(args.tasks_per_gpu)
+    if args.ready_free_frac is not None:
+        cfg["gpu_ready_free_frac"] = float(args.ready_free_frac)
+    if args.ready_timeout is not None:
+        cfg["gpu_ready_timeout"] = float(args.ready_timeout)
+
+    try:
+        save_config(cfg)
+    except ValueError as exc:
+        die(str(exc))
+    print(colour("✓", GREEN, BOLD), f"Initialised ~/.gpu-scheduler/ with GPU indices: {gpu_indices}")
+    print(f"  warmup_gb:     {cfg['warmup_gb']}")
+    print(f"  poll_interval: {cfg['poll_interval']}s")
+    print(f"  tasks_per_gpu: {cfg['tasks_per_gpu']}")
+    print(f"  ready_free:    {cfg['gpu_ready_free_frac']:.2f}")
+    print(f"  ready_timeout: {cfg['gpu_ready_timeout']}s")
+    print()
+    print(f"  Run:  {colour('gpu-scheduler start', BOLD)}")
+
+
+# ── start ─────────────────────────────────────────────────────────────────────
+
+def cmd_start(args) -> None:
+    if is_dispatcher_running():
+        pid = read_dispatcher_pid()
+        print(colour("✓", GREEN), f"Dispatcher already running (PID {pid}).")
+        return
+
+    try:
+        validate_config(load_config())
+    except FileNotFoundError as e:
+        die(str(e))
+    except ValueError as e:
+        die(f"Invalid config: {e}")
+
+    dispatcher_script = LIB_DIR / "dispatcher.py"
+    if not dispatcher_script.exists():
+        die(f"Library not installed: {dispatcher_script}\nRun install.sh first.")
+
+    if args.foreground:
+        # Run in foreground (useful for debugging / systemd)
+        os.execv(sys.executable, [sys.executable, str(dispatcher_script)])
+        # execv replaces the process; line below is unreachable
+        return
+
+    # Daemonise: double-fork, redirect stdio
+    log_path = str(DISPATCHER_LOG)
+
+    # Use nohup + redirect so the process survives terminal close
+    log_fh = open(log_path, "a")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(dispatcher_script)],
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        log_fh.close()
+    # Give it a moment to write the PID file
+    import time
+    for _ in range(20):
+        time.sleep(0.1)
+        if PID_FILE.exists():
+            break
+
+    pid = read_dispatcher_pid()
+    if pid:
+        print(colour("✓", GREEN), f"Dispatcher started (PID {pid}).")
+        print(f"  Logs: {DISPATCHER_LOG}")
+    else:
+        print(colour("✗", RED), "Dispatcher may have crashed immediately. Check:")
+        print(f"  {DISPATCHER_LOG}")
+        sys.exit(1)
+
+
+# ── stop ──────────────────────────────────────────────────────────────────────
+
+def _configured_stop_timeout() -> float:
+    try:
+        cfg = load_config()
+        return max(DISPATCHER_STOP_TIMEOUT, float(cfg.get("gpu_ready_timeout", 0)) + 20.0)
+    except Exception:
+        return DISPATCHER_STOP_TIMEOUT
+
+
+def _stop_dispatcher(force: bool = False, timeout: float | None = None) -> bool:
+    pid = read_dispatcher_pid()
+    if pid is None:
+        print(colour("·", GREY), "Dispatcher is not running.")
+        PID_FILE.unlink(missing_ok=True)
+        return True
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print(colour("·", GREY), "Dispatcher process not found (stale PID file).")
+        PID_FILE.unlink(missing_ok=True)
+        return True
+
+    # Wait for it to exit. This must exceed gpu_ready_timeout because shutdown
+    # signals may arrive while the dispatcher is waiting for warmup memory.
+    import time
+    timeout = _configured_stop_timeout() if timeout is None else timeout
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.2)
+        if not is_dispatcher_running():
+            print(colour("✓", GREEN), f"Dispatcher stopped (was PID {pid}).")
+            return True
+
+    if force:
+        print(colour("✗", RED), f"Dispatcher (PID {pid}) did not stop in {timeout:.0f} s; sending SIGKILL.")
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for _ in range(50):
+            time.sleep(0.1)
+            if not is_dispatcher_running():
+                PID_FILE.unlink(missing_ok=True)
+                return True
+    print(colour("✗", RED), f"Dispatcher (PID {pid}) did not stop in {timeout:.0f} s. "
+          "Try: kill -9 " + str(pid))
+    return False
+
+
+def cmd_stop(args) -> None:
+    if not _stop_dispatcher(force=False):
+        sys.exit(1)
+
+
+# ── restart ───────────────────────────────────────────────────────────────────
+
+def cmd_restart(args) -> None:
+    cmd_stop(args)
+    cmd_start(args)
+
+
+# ── status ────────────────────────────────────────────────────────────────────
+
+def cmd_status(args) -> None:
+    # Dispatcher state
+    pid = read_dispatcher_pid()
+    if pid:
+        print(colour(f"● Dispatcher running", GREEN, BOLD), f"(PID {pid})")
+    else:
+        print(colour("○ Dispatcher stopped", RED, BOLD))
+
+    # Config
+    try:
+        cfg = validate_config(load_config())
+        print(f"  GPUs:          {cfg['gpu_indices']}")
+        print(f"  Warmup:        {cfg['warmup_gb']} GB")
+        print(f"  Tasks per GPU: {cfg.get('tasks_per_gpu', 1)}")
+        print(f"  Ready check:   {cfg.get('gpu_ready_free_frac', 0):.2f} free, {cfg.get('gpu_ready_timeout', 0)}s")
+    except FileNotFoundError:
+        print(colour("  (not initialised – run: gpu-scheduler init --gpus ...)", YELLOW))
+        return
+    except ValueError as exc:
+        print(colour(f"  invalid config: {exc}", RED))
+        return
+
+    # Queue depths
+    n_queue   = len(list(QUEUE_DIR.glob("*.json")))
+    n_running = len(list(RUNNING_DIR.glob("*.json")))
+    n_done    = len(list(DONE_DIR.glob("*.json")))
+    n_failed  = len(list(FAILED_DIR.glob("*.json")))
+
+    print()
+    print(f"  {'Queued:':<12}{n_queue}")
+    print(f"  {'Running:':<12}{n_running}")
+    print(f"  {'Done:':<12}{n_done}")
+    print(f"  {'Failed:':<12}{n_failed}")
+
+    # Show queued tasks
+    queue = sorted_queue(list_tasks(QUEUE_DIR))
+    if queue:
+        print()
+        print(colour("  Pending tasks:", BOLD))
+        for t in queue:
+            print(f"    {colour(t['id'], CYAN)}  {t.get('script', '?')}")
+
+    # Show running tasks
+    running = list_tasks(RUNNING_DIR)
+    if running:
+        print()
+        print(colour("  Running tasks:", BOLD))
+        for t in running:
+            gpu = t.get("gpu_index", "?")
+            print(f"    {colour(t['id'], GREEN)}  GPU={gpu}  {t.get('script', '?')}")
+
+    if n_failed:
+        print()
+        failed = list_tasks(FAILED_DIR)
+        print(colour("  Failed tasks:", BOLD))
+        for t in failed[-5:]:  # show last 5
+            rc = t.get("returncode", "?")
+            print(f"    {colour(t['id'], RED)}  rc={rc}  {t.get('script', '?')}")
+
+
+# ── logs ──────────────────────────────────────────────────────────────────────
+
+def cmd_logs(args) -> None:
+    if args.task_id:
+        # Task log
+        log = LOGS_DIR / f"{args.task_id}.log"
+        if not log.exists():
+            # Try prefix match
+            matches = list(LOGS_DIR.glob(f"{args.task_id}*.log"))
+            if not matches:
+                die(f"No log found for task: {args.task_id}")
+            if len(matches) > 1:
+                die("Ambiguous task/log prefix: " + ", ".join(sorted(m.stem for m in matches)))
+            log = matches[0]
+        print(log.read_text(), end="")
+    else:
+        # Dispatcher log
+        if not DISPATCHER_LOG.exists():
+            die(f"No dispatcher log at {DISPATCHER_LOG}")
+        n = getattr(args, "n", 100)
+        lines = DISPATCHER_LOG.read_text().splitlines()
+        print("\n".join(lines[-n:]))
+
+
+# ── clear-queue ───────────────────────────────────────────────────────────────
+
+def cmd_clear_queue(args) -> None:
+    queue_files = list(QUEUE_DIR.glob("*.json"))
+    if not queue_files:
+        print(colour("·", GREY), "Queue is already empty.")
+        return
+    for f in queue_files:
+        f.unlink(missing_ok=True)
+    n = len(queue_files)
+    print(colour("✓", GREEN), f"Cleared {n} queued task{'s' if n != 1 else ''}.")
+
+
+# ── kill-gpu ──────────────────────────────────────────────────────────────────
+
+def _kill_proc_group(pid: int) -> None:
+    """SIGTERM a process group, escalate to SIGKILL after 6 s."""
+    import time
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        return  # already dead
+
+    for _ in range(30):
+        time.sleep(0.2)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def cmd_kill_gpu(args) -> None:
+    try:
+        cfg = validate_config(load_config())
+    except FileNotFoundError as e:
+        die(str(e))
+    except ValueError as e:
+        die(f"Invalid config: {e}")
+
+    if args.gpu not in cfg["gpu_indices"]:
+        die(f"GPU {args.gpu} is not in the managed list {cfg['gpu_indices']}.")
+
+    cfg["gpu_indices"].remove(args.gpu)
+    save_config(cfg)
+    print(colour("✓", GREEN),
+          f"Removed GPU {args.gpu} from managed list → {cfg['gpu_indices']}.")
+
+    dispatcher_pid = read_dispatcher_pid()
+    if dispatcher_pid:
+        try:
+            os.kill(dispatcher_pid, signal.SIGHUP)
+            print(colour("✓", GREEN),
+                  "Signalled dispatcher to release GPU and re-enqueue any running task.")
+            return
+        except ProcessLookupError:
+            dispatcher_pid = None  # fall through to manual handling
+
+    # Dispatcher is not running; handle kill + re-enqueue manually (no race).
+    running_tasks = list_tasks(RUNNING_DIR)
+    matching = [t for t in running_tasks if t.get("gpu_index") == args.gpu]
+    requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on")
+    for task in matching:
+        pid = task.get("pid")
+        if pid:
+            _kill_proc_group(pid)
+        # Preserve enqueue_time so each task retains its original queue position.
+        requeue = {k: task[k] for k in requeue_keys if k in task}
+        write_task(QUEUE_DIR, requeue)
+        task["_path"].unlink(missing_ok=True)
+        print(colour("✓", GREEN),
+              f"Re-enqueued task {colour(task['id'], CYAN)} from GPU {args.gpu}.")
+    if not matching:
+        print(colour("·", GREY), f"No running task found on GPU {args.gpu}.")
+
+
+# ── add-gpu ───────────────────────────────────────────────────────────────────
+
+def cmd_add_gpu(args) -> None:
+    try:
+        cfg = validate_config(load_config())
+    except FileNotFoundError as e:
+        die(str(e))
+    except ValueError as e:
+        die(f"Invalid config: {e}")
+
+    if args.gpu in cfg["gpu_indices"]:
+        print(colour("·", GREY),
+              f"GPU {args.gpu} is already in the managed list {cfg['gpu_indices']}.")
+        return
+
+    cfg["gpu_indices"].append(args.gpu)
+    cfg["gpu_indices"].sort()
+    save_config(cfg)
+    print(colour("✓", GREEN),
+          f"Added GPU {args.gpu} to managed list → {cfg['gpu_indices']}.")
+
+    dispatcher_pid = read_dispatcher_pid()
+    if dispatcher_pid:
+        try:
+            os.kill(dispatcher_pid, signal.SIGHUP)
+            print(colour("✓", GREEN), "Signalled dispatcher to start managing the new GPU.")
+        except ProcessLookupError:
+            print(colour("·", GREY),
+                  "Dispatcher exited; GPU will be managed when it next starts.")
+    else:
+        print(colour("·", GREY),
+              f"Dispatcher is not running; GPU {args.gpu} will be managed when it starts.")
+
+
+# ── nuke ──────────────────────────────────────────────────────────────────────
+
+def cmd_nuke(args) -> None:
+    if not args.yes:
+        print(colour("This will:", YELLOW, BOLD))
+        print("  • Stop the dispatcher")
+        print("  • Kill all running tasks")
+        print("  • Clear the entire queue")
+        print()
+        try:
+            confirm = input("Proceed? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print(colour("Aborted.", GREY))
+            return
+        if confirm not in ("y", "yes"):
+            print(colour("Aborted.", GREY))
+            return
+
+    # 1. Stop dispatcher first so it can't race us on running/ files.
+    if not _stop_dispatcher(force=True, timeout=10.0):
+        die("Could not stop dispatcher; refusing to race running task files.")
+
+    # 2. Kill any remaining task processes and move them to failed/.
+    running_tasks = list_tasks(RUNNING_DIR)
+    for task in running_tasks:
+        pid     = task.get("pid")
+        task_id = task["id"]
+        gpu     = task.get("gpu_index", "?")
+        if pid:
+            _kill_proc_group(pid)
+        print(colour("✓", GREEN),
+              f"Terminated task {colour(task_id, CYAN)} (PID {pid}) on GPU {gpu}.")
+        result = {k: v for k, v in task.items() if not k.startswith("_")}
+        result["end_time"]     = datetime.now(tz=timezone.utc).isoformat()
+        result["returncode"]   = -9
+        result["failure_note"] = "killed via gpu-scheduler nuke"
+        write_task(FAILED_DIR, result)
+        task["_path"].unlink(missing_ok=True)
+
+    # 3. Clear queue.
+    queue_files = list(QUEUE_DIR.glob("*.json"))
+    for f in queue_files:
+        f.unlink(missing_ok=True)
+    if queue_files:
+        n = len(queue_files)
+        print(colour("✓", GREEN),
+              f"Cleared {n} queued task{'s' if n != 1 else ''}.")
+
+    print(colour("✓", GREEN), "Nuke complete.")
+
+
+# ── CLI wiring ────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="gpu-scheduler",
+        description="Manage the GPU scheduler daemon.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Initialise config and directory structure.")
+    p_init.add_argument("--gpus", required=True,
+                        help="Comma-separated GPU indices, e.g. 0,1,2")
+    p_init.add_argument("--warmup-gb", type=float, default=None,
+                        help="Warmup matmul size in GB. Default 0 = auto (80%% of free GPU VRAM).")
+    p_init.add_argument("--poll", type=float, default=None,
+                        help=f"Dispatcher poll interval in seconds (default: {DEFAULT_CONFIG['poll_interval']})")
+    p_init.add_argument("--tasks-per-gpu", type=int, default=None,
+                        help=f"Max concurrent tasks per GPU (default: {DEFAULT_CONFIG['tasks_per_gpu']}).")
+    p_init.add_argument("--ready-free-frac", type=float, default=None,
+                        help=f"Required free VRAM fraction before first task on an idle GPU (default: {DEFAULT_CONFIG['gpu_ready_free_frac']}).")
+    p_init.add_argument("--ready-timeout", type=float, default=None,
+                        help=f"Seconds to wait for idle GPU memory to release (default: {DEFAULT_CONFIG['gpu_ready_timeout']}).")
+
+    # start
+    p_start = sub.add_parser("start", help="Start the dispatcher daemon.")
+    p_start.add_argument("--foreground", "-f", action="store_true",
+                         help="Run in the foreground (don't daemonise).")
+
+    # stop
+    sub.add_parser("stop", help="Stop the dispatcher daemon.")
+
+    # restart
+    p_restart = sub.add_parser("restart", help="Restart the dispatcher daemon.")
+    p_restart.add_argument("--foreground", "-f", action="store_true")
+
+    # status
+    sub.add_parser("status", help="Show dispatcher and queue status.")
+
+    # logs
+    p_logs = sub.add_parser("logs", help="Print dispatcher log or a task's log.")
+    p_logs.add_argument("task_id", nargs="?", default=None,
+                        help="Task ID (prefix OK). Omit for dispatcher log.")
+    p_logs.add_argument("-n", type=int, default=100,
+                        help="Lines to show from dispatcher log (default: 100).")
+
+    # clear-queue
+    sub.add_parser("clear-queue", help="Delete all pending tasks from the queue.")
+
+    # kill-gpu
+    p_kill_gpu = sub.add_parser(
+        "kill-gpu",
+        help="Kill any running task on a GPU (re-enqueuing it) and remove it from the managed list.",
+    )
+    p_kill_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX",
+                            help="GPU index to release.")
+
+    # add-gpu
+    p_add_gpu = sub.add_parser("add-gpu", help="Add a GPU to the managed list.")
+    p_add_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX",
+                           help="GPU index to add.")
+
+    # nuke
+    p_nuke = sub.add_parser(
+        "nuke",
+        help="Kill all running tasks, clear the queue, and stop the dispatcher.",
+    )
+    p_nuke.add_argument("--yes", "-y", action="store_true",
+                        help="Skip confirmation prompt.")
+
+    args = parser.parse_args()
+
+    dispatch = {
+        "init":        cmd_init,
+        "start":       cmd_start,
+        "stop":        cmd_stop,
+        "restart":     cmd_restart,
+        "status":      cmd_status,
+        "logs":        cmd_logs,
+        "clear-queue": cmd_clear_queue,
+        "kill-gpu":    cmd_kill_gpu,
+        "add-gpu":     cmd_add_gpu,
+        "nuke":        cmd_nuke,
+    }
+    dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

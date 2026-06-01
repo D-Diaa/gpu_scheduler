@@ -1,0 +1,382 @@
+# gpu-scheduler — Reference for Claude
+
+This file documents the GPU scheduler system for fast, accurate interaction by
+an AI agent.  Read this before issuing any commands.
+
+---
+
+## Overview
+
+`gpu-scheduler` is a user-space GPU job scheduler that:
+
+1. **Owns** a fixed set of GPU indices (set at `init` time).
+2. **Keeps idle GPUs warm** by running a continuous large matmul
+   (`warmup.py`) on each idle/between-job GPU.
+3. **Dispatches queued bash scripts** FIFO (within priority) to GPU *slots*.
+   Each GPU has `tasks_per_gpu` slots (default 1); tasks are spread evenly
+   across GPUs.  Each script runs with `CUDA_VISIBLE_DEVICES` set to the
+   assigned GPU index.
+4. **Logs** each task's stdout/stderr to `~/.gpu-scheduler/logs/<task_id>.log`.
+
+---
+
+## Installation paths
+
+| Path | Purpose |
+|---|---|
+| `~/.gpu-scheduler/lib/` | Python source: `common.py`, `dispatcher.py`, `warmup.py` |
+| `~/.gpu-scheduler/config.json` | GPU indices, warmup size, poll interval |
+| `~/.gpu-scheduler/queue/` | Pending task JSON files |
+| `~/.gpu-scheduler/running/` | Currently running task JSON files |
+| `~/.gpu-scheduler/done/` | Completed task JSON files |
+| `~/.gpu-scheduler/failed/` | Failed task JSON files |
+| `~/.gpu-scheduler/logs/` | Per-task stdout/stderr logs |
+| `~/.gpu-scheduler/exit-codes/` | Per-task exit-code sidecars used for restart recovery |
+| `~/.gpu-scheduler/dispatcher.log` | Dispatcher daemon log |
+| `~/.gpu-scheduler/dispatcher.pid` | Daemon PID (exists only while running) |
+| `~/.gpu-scheduler/dispatcher.lock` | Singleton lock held by the live dispatcher |
+| `~/.local/bin/gpu-scheduler` | Main daemon CLI |
+| `~/.local/bin/gpu-enqueue` | Enqueue a task |
+| `~/.local/bin/gpu-delete` | Delete a queued task |
+| `~/.local/bin/gpu-status` | Detailed status |
+
+---
+
+## config.json schema
+
+```json
+{
+  "gpu_indices":   [0, 1, 2],   // GPU indices owned by the scheduler
+  "warmup_gb":     0.0,         // Warmup target GB; 0 = auto (80% of free GPU VRAM)
+  "poll_interval": 1.0,         // seconds between dispatcher loop ticks
+  "tasks_per_gpu": 1,           // max concurrent tasks per GPU (slots per GPU)
+  "gpu_ready_free_frac": 0.90,  // required free VRAM before first task on an idle GPU
+  "gpu_ready_timeout": 30.0     // max seconds to wait for warmup memory to release
+}
+```
+
+---
+
+## Task JSON schema
+
+Every task (in queue/, running/, done/, failed/) is a JSON file named
+`<task_id>.json`.
+
+### Queued / enqueued fields
+```json
+{
+  "id":           "20240527_123456_abc123",
+  "script":       "/absolute/path/to/script.sh",
+  "workdir":      "/absolute/working/directory",
+  "env":          { "KEY": "val" },
+  "priority":     0,
+  "enqueue_time": "2024-05-27T12:34:56.789+00:00",
+  "depends_on":   ["20240527_123000_parent"]
+}
+```
+
+### Additional fields added when task starts (running/)
+```json
+{
+  "start_time":   "2024-05-27T12:35:00.000+00:00",
+  "gpu_index":    0,
+  "pid":          12345
+}
+```
+
+### Additional fields added when task finishes (done/ or failed/)
+```json
+{
+  "end_time":     "2024-05-27T12:40:00.000+00:00",
+  "returncode":   0,
+  "failure_note": "optional: reason if script was never started"
+}
+```
+
+---
+
+## Task IDs
+
+Format: `YYYYMMDD_HHMMSS_xxxxxx` (UTC date-time + 6 random alphanumeric chars).
+
+All CLI commands accept either the full ID or any unique prefix.
+
+---
+
+## CLI quick reference
+
+### Setup / daemon management
+
+```bash
+# First-time setup (run once)
+gpu-scheduler init --gpus 0,1,2
+
+# Init with custom warmup size and poll interval
+gpu-scheduler init --gpus 0,1 --warmup-gb 10 --poll 0.5
+
+# Init with 4 concurrent tasks per GPU
+gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
+
+# Tune the idle-GPU readiness check
+gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
+
+# Start daemon (background)
+gpu-scheduler start
+
+# Start in foreground (for debugging)
+gpu-scheduler start --foreground
+
+# Stop daemon
+gpu-scheduler stop
+
+# Restart daemon
+gpu-scheduler restart
+
+# Show brief status + queue
+gpu-scheduler status
+
+# Show full dispatcher log (last 100 lines)
+gpu-scheduler logs
+
+# Show a task's stdout/stderr log
+gpu-scheduler logs <task_id>
+```
+
+### Enqueueing tasks
+
+```bash
+# Enqueue a script (workdir = current directory)
+TASK_ID=$(gpu-enqueue /path/to/train.sh)
+echo $TASK_ID
+
+# Enqueue with explicit workdir
+gpu-enqueue train.sh --workdir /data/experiments/run1
+
+# Enqueue with extra env vars
+gpu-enqueue eval.sh --env MODEL=/ckpt/best.pt --env BATCH=64
+
+# High-priority task (runs before default-priority tasks)
+gpu-enqueue urgent.sh --priority -1
+
+# Low-priority task
+gpu-enqueue batch_sweep.sh --priority 10
+
+# Run only after another task succeeds
+gpu-enqueue eval.sh --after 20240527_123456_abc123
+```
+
+`--after` accepts full IDs or unique prefixes. Dependencies are stored as full
+IDs; missing or ambiguous dependency IDs are rejected at enqueue time. If a
+dependency fails or is deleted, queued dependents are cascade-failed.
+
+### Deleting queued tasks
+
+```bash
+# Delete a specific task (full ID or unique prefix)
+gpu-delete 20240527_123456_abc123
+
+# Delete multiple
+gpu-delete <id1> <id2>
+```
+
+Note: running tasks cannot be deleted via `gpu-delete`.
+
+### Clearing the queue
+
+```bash
+# Remove all pending tasks from the queue (running tasks are unaffected)
+gpu-scheduler clear-queue
+```
+
+### Removing a GPU from the managed pool
+
+```bash
+# Remove GPU 2: re-enqueue its running task (if any) and stop managing it
+gpu-scheduler kill-gpu 2
+```
+
+If the dispatcher is running, it handles the kill and re-enqueue atomically
+(via SIGHUP) so the task lands back in the queue with its original
+`enqueue_time` and dependencies preserved.  If the dispatcher is stopped, the
+CLI kills the process and moves the file directly.
+
+### Adding a GPU to the managed pool
+
+```bash
+# Start managing GPU 3 (sends SIGHUP if dispatcher is running)
+gpu-scheduler add-gpu 3
+```
+
+### Nuke (emergency stop)
+
+```bash
+# Kill all running tasks, clear the queue, and stop the dispatcher.
+# Asks for confirmation unless --yes/-y is passed.
+gpu-scheduler nuke
+gpu-scheduler nuke --yes    # skip the prompt
+```
+
+### Status
+
+```bash
+# Human-readable status
+gpu-status
+
+# Show full queue (no truncation)
+gpu-status --queue
+
+# Show more history
+gpu-status --done 20 --failed 20
+
+# Machine-readable JSON (for scripting)
+gpu-status --json
+```
+
+`gpu-status` exits 0 if dispatcher is running, 1 if stopped.
+
+---
+
+## Environment variables set on each task
+
+| Variable | Value |
+|---|---|
+| `CUDA_VISIBLE_DEVICES` | Assigned GPU index (e.g. `"2"`) |
+| `GPU_SCHEDULER_TASK_ID` | Full task ID string |
+| `GPU_SCHEDULER_GPU_INDEX` | Same as CUDA_VISIBLE_DEVICES (integer string) |
+
+Inside a task script, `torch.cuda.current_device()` will return `0` (because
+`CUDA_VISIBLE_DEVICES` remaps the assigned GPU to position 0).
+
+---
+
+## Priority system
+
+Lower integer = higher priority = runs first.
+
+- Default: `0`
+- High priority: negative integers (e.g. `-1`, `-10`)
+- Low priority: positive integers (e.g. `5`, `100`)
+
+Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
+
+---
+
+## Warmup behaviour
+
+- When **all slots on a GPU are empty** (fully idle), the dispatcher starts
+  `warmup.py` on it as a subprocess (`CUDA_VISIBLE_DEVICES=<idx>`).
+- Warmup does **not** run on a GPU that has any running tasks, even if free
+  slots remain.
+- By default (when `warmup_gb = 0`), `warmup.py` queries currently free VRAM
+  via `torch.cuda.mem_get_info` and allocates **80 % of free VRAM**
+  split across three `d × d` float16 matrices (A, B, C = A @ B).
+  This means the warmup adapts to how much memory other processes are using.
+- If `warmup_gb > 0` in config, that fixed GB value is used instead.
+- On OOM the warmup retries with progressively smaller matrices (70 %, 60 %,
+  50 %, 40 %, 30 % of the original target).
+- If the warmup process crashes it is automatically restarted on the next
+  dispatcher tick.
+- When the first task is assigned to a warming GPU, the dispatcher sends
+  `SIGTERM` to the warmup process group and waits up to 8 s for it to exit.
+- Before the first task on an idle GPU, the dispatcher can wait until
+  `nvidia-smi` reports at least `gpu_ready_free_frac` free VRAM. This check is
+  skipped for additional slots on a GPU that already has running tasks.
+
+---
+
+## Signals to the dispatcher
+
+| Signal | Effect |
+|---|---|
+| `SIGTERM` | Graceful shutdown (stops warmup processes, exits loop; running tasks continue) |
+| `SIGINT` | Same as SIGTERM |
+| `SIGHUP` | Reload config: `poll_interval`, `warmup_gb`, `tasks_per_gpu`, and `gpu_indices` (adds/removes GPUs live; removed GPUs have their running tasks killed and re-enqueued; increasing `tasks_per_gpu` takes effect immediately, decreasing drains in place) |
+
+Only one dispatcher can run at a time. A lock file prevents concurrent starts,
+and startup reattaches live tasks from `running/` before dispatching more work
+or starting warmup on their GPUs.
+
+---
+
+## Operational recipes
+
+### Check if a task succeeded
+
+```bash
+ls ~/.gpu-scheduler/done/<task_id>.json   # exists → success
+ls ~/.gpu-scheduler/failed/<task_id>.json # exists → failure
+cat ~/.gpu-scheduler/logs/<task_id>.log   # stdout/stderr
+```
+
+### Watch the queue drain
+
+```bash
+watch -n 2 gpu-status
+```
+
+### Get structured JSON for scripting
+
+```bash
+gpu-status --json | jq '.queue | length'   # pending count
+gpu-status --json | jq '.running[].id'     # running task IDs
+```
+
+### Enqueue many scripts at once
+
+```bash
+for cfg in configs/*.yaml; do
+    gpu-enqueue run.sh --env CONFIG=$cfg
+done
+```
+
+### Change warmup size without restarting
+
+```bash
+# Edit config, then send SIGHUP to reload
+python3 -c "
+import json, pathlib
+p = pathlib.Path.home() / '.gpu-scheduler/config.json'
+c = json.loads(p.read_text())
+c['warmup_gb'] = 10.0
+p.write_text(json.dumps(c, indent=2))
+"
+kill -HUP $(cat ~/.gpu-scheduler/dispatcher.pid)
+# Warmup size takes effect when the current warmup process is next restarted.
+```
+
+---
+
+## File layout (after install)
+
+```
+~/.gpu-scheduler/
+├── config.json
+├── dispatcher.log
+├── dispatcher.pid        ← only while running
+├── dispatcher.lock       ← held by live dispatcher
+├── exit-codes/           ← task return-code sidecars for restart recovery
+├── lib/
+│   ├── common.py
+│   ├── dispatcher.py
+│   └── warmup.py
+├── queue/
+│   └── <task_id>.json    ← enqueued, not yet started
+├── running/
+│   └── <task_id>.json    ← currently running
+├── done/
+│   └── <task_id>.json    ← finished with rc=0
+├── failed/
+│   └── <task_id>.json    ← finished with rc≠0
+└── logs/
+    └── <task_id>.log     ← task stdout+stderr
+```
+
+---
+
+## Reinstalling / updating
+
+```bash
+cd /path/to/gpu_scheduler_repo
+bash install.sh          # copies src/ and bin/ again; no state is lost
+gpu-scheduler restart    # pick up new dispatcher code
+```

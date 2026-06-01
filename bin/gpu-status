@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+gpu-status — detailed view of the GPU scheduler state.
+
+Shows dispatcher health, per-GPU state, pending queue, running tasks,
+and recent completions.
+
+Usage
+-----
+  gpu-status [--queue] [--done N] [--failed N] [--json]
+
+Options
+-------
+  --queue        Show full pending queue details.
+  --done N       Show N most recent completed tasks (default: 5).
+  --failed N     Show N most recent failed tasks (default: 5).
+  --json         Emit machine-readable JSON.
+
+Exit codes
+----------
+  0  Dispatcher is running.
+  1  Dispatcher is stopped.
+"""
+
+import argparse
+import json as json_mod
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ── Bootstrap ─────────────────────────────────────────────────────────────────
+_LIB = Path.home() / ".gpu-scheduler" / "lib"
+sys.path.insert(0, str(_LIB))
+
+from common import (
+    QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
+    load_config, validate_config, is_dispatcher_running, read_dispatcher_pid,
+    list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
+    colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET,
+)
+
+
+def _age(iso: str) -> str:
+    """Human-readable age of an ISO-8601 timestamp."""
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        secs = int((datetime.now(tz=timezone.utc) - dt).total_seconds())
+        if secs < 60:
+            return f"{secs}s ago"
+        if secs < 3600:
+            return f"{secs // 60}m ago"
+        if secs < 86400:
+            return f"{secs // 3600}h ago"
+        return f"{secs // 86400}d ago"
+    except Exception:
+        return iso
+
+
+def _short_id(task_id: str) -> str:
+    """Return last 8 chars of task ID for compact display."""
+    return task_id[-8:] if len(task_id) > 8 else task_id
+
+
+def print_status(args) -> bool:
+    """Print human-readable status.  Returns True if dispatcher is running."""
+    running = is_dispatcher_running()
+    pid     = read_dispatcher_pid()
+
+    # ── Header ───────────────────────────────────────────────────────────────
+    if running:
+        print(colour(f"● Dispatcher running", GREEN, BOLD) + f"  (PID {pid})")
+    else:
+        print(colour("○ Dispatcher stopped", RED, BOLD))
+
+    try:
+        cfg = validate_config(load_config())
+        gpus = cfg["gpu_indices"]
+        tpg  = cfg.get("tasks_per_gpu", 1)
+        print(f"  GPUs owned     : {gpus}")
+        print(f"  Tasks per GPU  : {tpg}")
+        print(f"  Warmup         : {cfg['warmup_gb']} GB per idle GPU")
+        print(f"  Ready check    : {cfg.get('gpu_ready_free_frac', 0):.2f} free, {cfg.get('gpu_ready_timeout', 0)}s")
+    except FileNotFoundError:
+        print(colour("  (not initialised – run: gpu-scheduler init --gpus ...)", YELLOW))
+        return running
+    except ValueError as exc:
+        print(colour(f"  invalid config: {exc}", RED))
+        return running
+
+    # ── Running tasks ─────────────────────────────────────────────────────────
+    rtasks = list_tasks(RUNNING_DIR)
+    print()
+    if rtasks:
+        # Group by GPU index for slot-aware display
+        from collections import defaultdict
+        by_gpu: dict = defaultdict(list)
+        for t in rtasks:
+            by_gpu[t.get("gpu_index", "?")].append(t)
+
+        total_slots = len(gpus) * tpg
+        used_slots  = len(rtasks)
+        print(colour(f"  ▶ Running ({used_slots}/{total_slots} slots)", GREEN, BOLD))
+        for gpu_idx in sorted(by_gpu.keys(), key=lambda x: (x != "?", x)):
+            gpu_tasks = by_gpu[gpu_idx]
+            slot_str  = f"{len(gpu_tasks)}/{tpg}"
+            print(f"    GPU {gpu_idx} [{slot_str}]")
+            for t in gpu_tasks:
+                age  = _age(t.get("start_time", ""))
+                name = Path(t.get("script", "?")).name
+                tid  = t["id"]
+                print(f"      {colour(tid, CYAN)}  {name}  ({age})")
+    else:
+        print(colour("  ▶ No running tasks", GREY))
+
+    # ── Pending queue ─────────────────────────────────────────────────────────
+    qtasks = sorted_queue(list_tasks(QUEUE_DIR))
+    print()
+    if qtasks:
+        done_ids   = task_ids_in(DONE_DIR)
+        failed_ids = task_ids_in(FAILED_DIR)
+        known_ids  = task_ids_in_all_state_dirs()
+        print(colour(f"  ⏳ Queue ({len(qtasks)} task{'s' if len(qtasks)!=1 else ''})", YELLOW, BOLD))
+        limit = None if args.queue else 10
+        for i, t in enumerate(qtasks):
+            if limit and i >= limit:
+                print(f"    ... and {len(qtasks) - limit} more (use --queue to show all)")
+                break
+            age  = _age(t.get("enqueue_time", ""))
+            name = Path(t.get("script", "?")).name
+            prio = t.get("priority", 0)
+            pstr = f" [p={prio}]" if prio != 0 else ""
+            deps = t.get("depends_on") or []
+            dstr = ""
+            if deps:
+                pending = [d for d in deps if d not in done_ids]
+                missing = [d for d in deps if d not in known_ids]
+                if any(d in failed_ids for d in deps):
+                    dstr = colour(" [dep FAILED]", RED)
+                elif missing:
+                    dstr = colour(" [dep missing]", RED)
+                elif pending:
+                    dstr = colour(f" [waiting on {len(pending)}/{len(deps)} dep]", YELLOW)
+                else:
+                    dstr = colour(" [deps ready]", GREEN)
+            print(f"    {i+1:>3}. {colour(t['id'], CYAN)}{pstr}{dstr}  {name}  ({age})")
+    else:
+        print(colour("  ⏳ Queue empty", GREY))
+
+    # ── Recent done ───────────────────────────────────────────────────────────
+    n_done = args.done
+    if n_done > 0:
+        dtasks = sorted(list_tasks(DONE_DIR),
+                        key=lambda t: t.get("end_time", ""), reverse=True)[:n_done]
+        print()
+        if dtasks:
+            print(colour(f"  ✓ Recent done (last {n_done})", GREEN))
+            for t in dtasks:
+                age  = _age(t.get("end_time", ""))
+                name = Path(t.get("script", "?")).name
+                print(f"    {colour(t['id'], GREY)}  {name}  ({age})")
+
+    # ── Recent failures ───────────────────────────────────────────────────────
+    n_fail = args.failed
+    if n_fail > 0:
+        ftasks = sorted(list_tasks(FAILED_DIR),
+                        key=lambda t: t.get("end_time", ""), reverse=True)[:n_fail]
+        if ftasks:
+            print()
+            print(colour(f"  ✗ Recent failures (last {n_fail})", RED))
+            for t in ftasks:
+                age  = _age(t.get("end_time", ""))
+                name = Path(t.get("script", "?")).name
+                rc   = t.get("returncode", "?")
+                note = t.get("failure_note", "")
+                line = f"    {colour(t['id'], RED)}  rc={rc}  {name}  ({age})"
+                if note:
+                    line += f"  [{note}]"
+                print(line)
+
+    print()
+    return running
+
+
+def print_json_status() -> bool:
+    """Print machine-readable JSON status."""
+    running = is_dispatcher_running()
+    pid     = read_dispatcher_pid()
+
+    try:
+        cfg = validate_config(load_config())
+    except FileNotFoundError:
+        cfg = {}
+    except ValueError as exc:
+        cfg = {"error": str(exc)}
+
+    def _clean(tasks):
+        return [{k: v for k, v in t.items() if not k.startswith("_")}
+                for t in tasks]
+
+    rtasks  = _clean(list_tasks(RUNNING_DIR))
+    gpus    = cfg.get("gpu_indices", [])
+    tpg     = cfg.get("tasks_per_gpu", 1)
+    out = {
+        "dispatcher": {
+            "running":      running,
+            "pid":          pid,
+        },
+        "config":  cfg,
+        "slots": {
+            "total":    len(gpus) * tpg,
+            "used":     len(rtasks),
+            "free":     len(gpus) * tpg - len(rtasks),
+        },
+        "queue":   _clean(sorted_queue(list_tasks(QUEUE_DIR))),
+        "running": rtasks,
+        "done":    _clean(list_tasks(DONE_DIR)),
+        "failed":  _clean(list_tasks(FAILED_DIR)),
+    }
+    print(json_mod.dumps(out, indent=2))
+    return running
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="gpu-status",
+        description="Show GPU scheduler status.",
+    )
+    parser.add_argument("--queue", action="store_true",
+                        help="Show full queue (no truncation).")
+    parser.add_argument("--done", type=int, default=5, metavar="N",
+                        help="Number of recent done tasks to show (default: 5).")
+    parser.add_argument("--failed", type=int, default=5, metavar="N",
+                        help="Number of recent failed tasks to show (default: 5).")
+    parser.add_argument("--json", action="store_true",
+                        help="Emit machine-readable JSON.")
+    args = parser.parse_args()
+
+    if args.json:
+        ok = print_json_status()
+    else:
+        ok = print_status(args)
+
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
