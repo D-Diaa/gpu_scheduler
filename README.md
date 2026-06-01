@@ -1,0 +1,352 @@
+# gpu-scheduler
+
+`gpu-scheduler` is a user-space GPU job scheduler for a single Unix user on a
+multi-GPU machine. It keeps configured GPUs warm when idle, runs queued Bash
+scripts with `CUDA_VISIBLE_DEVICES` pinned to an assigned GPU, and records task
+state in simple JSON files under `~/.gpu-scheduler`.
+
+The scheduler is intentionally small: no database, no root service, no cluster
+manager. It is useful when you have a workstation or shared box where you want
+FIFO GPU job dispatch, predictable GPU assignment, task logs, lightweight
+dependencies, and safe recovery across dispatcher restarts.
+
+## Features
+
+- FIFO queueing within integer priority buckets.
+- Configurable GPU pool and `tasks_per_gpu` slot count.
+- Per-task working directory, environment variables, and stdout/stderr logs.
+- Dependency support with `gpu-enqueue --after`.
+- Idle GPU warmup using a PyTorch matmul loop.
+- Optional VRAM readiness checks before dispatching the first task to an idle GPU.
+- Live GPU add/remove via config reload; removed GPUs have running tasks killed
+  and requeued.
+- Durable task state across dispatcher restarts.
+- Singleton dispatcher lock to prevent double scheduling.
+- Human-readable and JSON status output.
+
+## Requirements
+
+- Linux or another Unix-like system with Bash and Python 3.10+.
+- NVIDIA GPUs if you want real GPU scheduling.
+- `nvidia-smi` for the optional free-VRAM readiness check.
+- PyTorch with CUDA support for warmup. If PyTorch or CUDA is unavailable, the
+  warmup worker parks itself and task dispatch still works.
+
+The scheduler does not install Python packages. It uses the standard library for
+the daemon and CLIs; only `warmup.py` imports PyTorch at runtime.
+
+## Installation
+
+Clone the repo and run the installer:
+
+```bash
+git clone git@github.com:D-Diaa/gpu_scheduler.git
+cd gpu_scheduler
+bash install.sh
+```
+
+The installer copies:
+
+- Python library files to `~/.gpu-scheduler/lib/`
+- CLI scripts to `~/.local/bin/`
+- scheduler state directories to `~/.gpu-scheduler/`
+
+Make sure `~/.local/bin` is on your `PATH`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+## Quick Start
+
+Initialize the scheduler with the GPUs it should manage:
+
+```bash
+gpu-scheduler init --gpus 0,1,2
+```
+
+Start the dispatcher:
+
+```bash
+gpu-scheduler start
+```
+
+Create a task script:
+
+```bash
+cat > train.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+python train.py
+EOF
+chmod +x train.sh
+```
+
+Enqueue it:
+
+```bash
+gpu-enqueue ./train.sh
+```
+
+Check status:
+
+```bash
+gpu-status
+gpu-status --json
+```
+
+View logs:
+
+```bash
+gpu-scheduler logs
+gpu-scheduler logs <task_id>
+```
+
+Stop the dispatcher:
+
+```bash
+gpu-scheduler stop
+```
+
+Running tasks are left alive on graceful dispatcher shutdown. On the next start,
+the dispatcher reattaches live tasks from `running/` before dispatching more
+work.
+
+## Commands
+
+### `gpu-scheduler`
+
+Daemon and pool management:
+
+```bash
+gpu-scheduler init --gpus 0,1,2
+gpu-scheduler init --gpus 0,1 --warmup-gb 10 --poll 0.5
+gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
+gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
+
+gpu-scheduler start
+gpu-scheduler start --foreground
+gpu-scheduler stop
+gpu-scheduler restart
+gpu-scheduler status
+
+gpu-scheduler logs
+gpu-scheduler logs <task_id>
+
+gpu-scheduler clear-queue
+gpu-scheduler kill-gpu 2
+gpu-scheduler add-gpu 3
+gpu-scheduler nuke
+gpu-scheduler nuke --yes
+```
+
+`kill-gpu` removes a GPU from the managed pool. If a task is running there, it
+is killed and requeued with its original priority, enqueue time, environment,
+and dependencies preserved.
+
+`nuke` is the emergency path: stop the dispatcher, kill running tasks, move them
+to `failed/`, and clear the pending queue.
+
+### `gpu-enqueue`
+
+Add a Bash script to the queue:
+
+```bash
+gpu-enqueue ./train.sh
+gpu-enqueue ./train.sh --workdir /data/experiment-a
+gpu-enqueue ./eval.sh --env MODEL=/ckpt/best.pt --env BATCH=64
+gpu-enqueue ./urgent.sh --priority -1
+gpu-enqueue ./sweep.sh --priority 10
+gpu-enqueue ./eval.sh --after <task_id>
+```
+
+Lower priority numbers run first. Within the same priority, tasks run FIFO by
+`enqueue_time`.
+
+`--after` accepts full IDs or unique prefixes. Dependencies are stored as full
+task IDs. If any dependency fails or is deleted, queued dependents are
+cascade-failed.
+
+Scheduler-managed variables cannot be overridden through `--env`:
+
+- `CUDA_VISIBLE_DEVICES`
+- `GPU_SCHEDULER_*`
+
+### `gpu-delete`
+
+Delete pending tasks:
+
+```bash
+gpu-delete <task_id_or_unique_prefix>
+gpu-delete <id1> <id2>
+```
+
+Only queued tasks can be deleted. Running tasks are not stopped by
+`gpu-delete`. Deleting a queued task cascade-fails queued dependents.
+
+### `gpu-status`
+
+Inspect current state:
+
+```bash
+gpu-status
+gpu-status --queue
+gpu-status --done 20 --failed 20
+gpu-status --json
+```
+
+The JSON output is intended for scripting.
+
+## Runtime Environment
+
+Each task runs as:
+
+```bash
+bash /absolute/path/to/script.sh
+```
+
+The dispatcher sets:
+
+| Variable | Meaning |
+|---|---|
+| `CUDA_VISIBLE_DEVICES` | Assigned physical GPU index |
+| `GPU_SCHEDULER_TASK_ID` | Full scheduler task ID |
+| `GPU_SCHEDULER_GPU_INDEX` | Assigned physical GPU index |
+
+Inside CUDA frameworks, the assigned GPU is usually visible as device `0`
+because `CUDA_VISIBLE_DEVICES` remaps the selected physical GPU.
+
+## Configuration
+
+The config lives at `~/.gpu-scheduler/config.json`:
+
+```json
+{
+  "gpu_indices": [0, 1, 2],
+  "warmup_gb": 0.0,
+  "poll_interval": 1.0,
+  "tasks_per_gpu": 1,
+  "gpu_ready_free_frac": 0.9,
+  "gpu_ready_timeout": 30.0
+}
+```
+
+Fields:
+
+| Field | Description |
+|---|---|
+| `gpu_indices` | Physical GPU indices owned by the scheduler |
+| `warmup_gb` | Fixed warmup allocation target in GB; `0` means 80% of free VRAM |
+| `poll_interval` | Dispatcher loop sleep in seconds |
+| `tasks_per_gpu` | Number of concurrent task slots per GPU |
+| `gpu_ready_free_frac` | Required free VRAM fraction before first task on an idle GPU; `0` disables |
+| `gpu_ready_timeout` | Max seconds to wait for free VRAM before deferring dispatch |
+
+`gpu-scheduler add-gpu`, `gpu-scheduler kill-gpu`, and `SIGHUP` reload the live
+dispatcher configuration. Increasing `tasks_per_gpu` takes effect immediately;
+decreasing it drains existing overflow tasks before accepting more work on that
+GPU.
+
+## State Layout
+
+All runtime state is stored under `~/.gpu-scheduler/`:
+
+```text
+~/.gpu-scheduler/
+├── config.json
+├── dispatcher.log
+├── dispatcher.pid
+├── dispatcher.lock
+├── queue/
+├── running/
+├── done/
+├── failed/
+├── logs/
+├── exit-codes/
+└── lib/
+```
+
+Task state files are JSON documents named `<task_id>.json`.
+
+- `queue/`: pending tasks
+- `running/`: tasks believed to be running
+- `done/`: tasks that exited with return code `0`
+- `failed/`: tasks that exited nonzero or were failed by scheduler policy
+- `logs/`: per-task stdout/stderr logs
+- `exit-codes/`: restart-recovery sidecars written by task launch wrappers
+
+## Warmup Behavior
+
+When all slots on a GPU are idle, the dispatcher starts `warmup.py` on that GPU.
+By default, warmup allocates approximately 80% of currently free VRAM and runs a
+repeated float16 matrix multiply. This helps keep clocks and temperature up
+between jobs.
+
+Warmup is stopped before the first task starts on an idle GPU. The dispatcher can
+then wait for `nvidia-smi` to report sufficient free memory using
+`gpu_ready_free_frac` and `gpu_ready_timeout`. That readiness check is skipped
+for additional slots on a GPU that already has running tasks.
+
+## Failure and Recovery Model
+
+The dispatcher uses a lock file so only one dispatcher can schedule at a time.
+Task state transitions are file-based and atomic enough for local filesystem
+operation:
+
+1. Queued task JSON is claimed into `running/`.
+2. The task process is started with an exit-code sidecar path.
+3. On completion, the task moves to `done/` or `failed/`.
+
+If the dispatcher exits while tasks are running, task processes continue. On
+restart, the dispatcher reads `running/`, reattaches live PIDs, and waits for
+them before scheduling more work on those GPUs. If a recorded process is gone,
+the dispatcher uses the exit-code sidecar when available; otherwise it marks the
+task failed because the true exit code cannot be recovered.
+
+## Development
+
+Run syntax checks:
+
+```bash
+python -m py_compile \
+  src/common.py src/dispatcher.py src/warmup.py \
+  bin/gpu-scheduler bin/gpu-enqueue bin/gpu-delete bin/gpu-status \
+  tests/test_scheduler_integration.py
+```
+
+Run the integration tests:
+
+```bash
+python -m unittest discover tests
+```
+
+The tests run against a temporary `HOME`, fake scheduler state, and fake
+`nvidia-smi` where needed. They do not require real GPUs.
+
+## Limitations
+
+- This is a per-user scheduler, not a multi-user security boundary.
+- Tasks are Bash scripts; there is no container isolation.
+- Running tasks are not automatically killed on normal dispatcher stop.
+- Per-task wall-clock timeouts, retries, and GPU memory requests are not
+  implemented yet.
+- State is file-based and intended for local/user-home operation, not high-scale
+  cluster scheduling.
+
+## Uninstall
+
+Remove installed CLIs and library files while preserving state:
+
+```bash
+bash uninstall.sh
+```
+
+Remove all scheduler state as well:
+
+```bash
+bash uninstall.sh --purge
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
