@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gpu-status — detailed view of the GPU scheduler state.
+gpu-status - detailed view of the GPU scheduler state.
 
 Shows dispatcher health, per-GPU state, pending queue, running tasks,
 and recent completions.
@@ -8,13 +8,15 @@ and recent completions.
 Usage
 -----
   gpu-status [--queue] [--done N] [--failed N] [--json]
+  gpu-status --watch [--done N] [--failed N]
 
 Options
 -------
   --queue        Show full pending queue details.
-  --done N       Show N most recent completed tasks (default: 5).
-  --failed N     Show N most recent failed tasks (default: 5).
+  --done N       Show N most recent completed tasks (default: 5; all in watch).
+  --failed N     Show N most recent failed tasks (default: 5; all in watch).
   --json         Emit machine-readable JSON.
+  --watch        Open a persistent interactive terminal display.
 
 Exit codes
 ----------
@@ -24,11 +26,15 @@ Exit codes
 
 import argparse
 import json as json_mod
+import os
+import subprocess
 import sys
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-# ── Bootstrap ─────────────────────────────────────────────────────────────────
+# -- Bootstrap -----------------------------------------------------------------
 _LIB = Path.home() / ".gpu-scheduler" / "lib"
 sys.path.insert(0, str(_LIB))
 
@@ -38,6 +44,10 @@ from common import (
     list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET,
 )
+
+
+LOG_TAIL_BYTES = 256 * 1024
+LOG_TAIL_LINES = 5000
 
 
 def _age(iso: str) -> str:
@@ -63,121 +73,399 @@ def _short_id(task_id: str) -> str:
     return task_id[-8:] if len(task_id) > 8 else task_id
 
 
-def print_status(args) -> bool:
-    """Print human-readable status.  Returns True if dispatcher is running."""
-    running = is_dispatcher_running()
-    pid     = read_dispatcher_pid()
+def _task_name(task: dict) -> str:
+    return Path(task.get("script", "?")).name
 
-    # ── Header ───────────────────────────────────────────────────────────────
-    if running:
-        print(colour(f"● Dispatcher running", GREEN, BOLD) + f"  (PID {pid})")
-    else:
-        print(colour("○ Dispatcher stopped", RED, BOLD))
+
+def _clean(tasks: list[dict]) -> list[dict]:
+    return [{k: v for k, v in t.items() if not k.startswith("_")} for t in tasks]
+
+
+def _limited(tasks: list[dict], limit: int | None) -> list[dict]:
+    if limit is None:
+        return tasks
+    if limit <= 0:
+        return []
+    return tasks[:limit]
+
+
+def _gpu_sort_key(value) -> tuple[int, int | str]:
+    try:
+        return (0, int(value))
+    except (TypeError, ValueError):
+        return (1, str(value))
+
+
+def _running_sort_key(task: dict) -> tuple[tuple[int, int | str], str, str]:
+    return (
+        _gpu_sort_key(task.get("gpu_index")),
+        task.get("start_time", ""),
+        task.get("id", ""),
+    )
+
+
+def _load_status_snapshot(
+    *,
+    done_limit: int | None = 5,
+    failed_limit: int | None = 5,
+    include_gpu_metrics: bool = False,
+) -> dict:
+    """Collect scheduler state in a shape shared by human, JSON, and watch views."""
+    running = is_dispatcher_running()
+    pid = read_dispatcher_pid()
+    config_error = None
 
     try:
         cfg = validate_config(load_config())
-        gpus = cfg["gpu_indices"]
-        tpg  = cfg.get("tasks_per_gpu", 1)
-        print(f"  GPUs owned     : {gpus}")
-        print(f"  Tasks per GPU  : {tpg}")
-        print(f"  Warmup         : {cfg['warmup_gb']} GB per idle GPU")
-        print(f"  Ready check    : {cfg.get('gpu_ready_free_frac', 0):.2f} free, {cfg.get('gpu_ready_timeout', 0)}s")
     except FileNotFoundError:
-        print(colour("  (not initialised – run: gpu-scheduler init --gpus ...)", YELLOW))
-        return running
+        cfg = {}
+        config_error = "not initialised - run: gpu-scheduler init --gpus ..."
     except ValueError as exc:
-        print(colour(f"  invalid config: {exc}", RED))
+        cfg = {"error": str(exc)}
+        config_error = f"invalid config: {exc}"
+
+    rtasks = sorted(list_tasks(RUNNING_DIR), key=_running_sort_key)
+    qtasks = sorted_queue(list_tasks(QUEUE_DIR))
+    dtasks = sorted(list_tasks(DONE_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
+    ftasks = sorted(list_tasks(FAILED_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
+
+    gpus = cfg.get("gpu_indices", [])
+    tpg = cfg.get("tasks_per_gpu", 1)
+    gpu_metrics = {}
+    if include_gpu_metrics and gpus:
+        gpu_metrics = _query_gpu_metrics(gpus)
+
+    return {
+        "dispatcher": {
+            "running": running,
+            "pid": pid,
+        },
+        "config": cfg,
+        "config_error": config_error,
+        "slots": {
+            "total": len(gpus) * tpg,
+            "used": len(rtasks),
+            "free": len(gpus) * tpg - len(rtasks),
+        },
+        "queue": qtasks,
+        "running": rtasks,
+        "done": _limited(dtasks, done_limit),
+        "failed": _limited(ftasks, failed_limit),
+        "done_ids": task_ids_in(DONE_DIR),
+        "failed_ids": task_ids_in(FAILED_DIR),
+        "known_ids": task_ids_in_all_state_dirs(),
+        "gpu_metrics": gpu_metrics,
+        "timestamp": datetime.now(tz=timezone.utc),
+    }
+
+
+def _parse_int(value: str) -> int | None:
+    value = value.strip()
+    if not value or value.lower() in {"n/a", "na", "none", "[not supported]"}:
+        return None
+    try:
+        return int(float(value))
+    except ValueError:
+        return None
+
+
+def _unknown_gpu_metric(index: int) -> dict:
+    return {
+        "index": index,
+        "gpu_util": None,
+        "mem_used": None,
+        "mem_total": None,
+        "mem_free": None,
+    }
+
+
+def _parse_nvidia_smi_gpu_metrics(output: str) -> dict[int, dict]:
+    metrics: dict[int, dict] = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 5:
+            continue
+        index = _parse_int(parts[0])
+        if index is None:
+            continue
+        metrics[index] = {
+            "index": index,
+            "gpu_util": _parse_int(parts[1]),
+            "mem_used": _parse_int(parts[2]),
+            "mem_total": _parse_int(parts[3]),
+            "mem_free": _parse_int(parts[4]),
+        }
+    return metrics
+
+
+def _query_gpu_metrics(gpu_indices: list[int], timeout: float = 1.0) -> dict[int, dict]:
+    metrics = {idx: _unknown_gpu_metric(idx) for idx in gpu_indices}
+    if not gpu_indices:
+        return metrics
+
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,utilization.gpu,memory.used,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+                "--id=" + ",".join(str(idx) for idx in gpu_indices),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=max(0.1, timeout),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return metrics
+
+    if out.returncode != 0:
+        return metrics
+
+    parsed = _parse_nvidia_smi_gpu_metrics(out.stdout)
+    for idx in gpu_indices:
+        if idx in parsed:
+            metrics[idx] = parsed[idx]
+    return metrics
+
+
+def _fit(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    text = str(text).replace("\t", "    ")
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "~"
+    return text[: width - 1] + "~"
+
+
+def _render_bar(ratio: float | None, width: int = 12) -> str:
+    width = max(1, width)
+    if ratio is None:
+        return "[" + ("?" * width) + "]"
+    ratio = min(1.0, max(0.0, ratio))
+    filled = int(round(ratio * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def _mib_to_gib(value: int | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value / 1024:.1f}"
+
+
+def _queue_dep_label(task: dict, done_ids: set, failed_ids: set, known_ids: set) -> str:
+    deps = task.get("depends_on") or []
+    if not deps:
+        return ""
+    pending = [d for d in deps if d not in done_ids]
+    missing = [d for d in deps if d not in known_ids]
+    if any(d in failed_ids for d in deps):
+        return "dep FAILED"
+    if missing:
+        return "dep missing"
+    if pending:
+        return f"waiting {len(pending)}/{len(deps)} dep"
+    return "deps ready"
+
+
+def _queue_dep_is_waiting(task: dict, done_ids: set, failed_ids: set, known_ids: set) -> bool:
+    return _queue_dep_label(task, done_ids, failed_ids, known_ids).startswith("waiting")
+
+
+def _format_env_pairs(env: dict) -> str:
+    if not env:
+        return "(none)"
+    return "  ".join(f"{key}={env[key]}" for key in sorted(env))
+
+
+def _find_task_in_snapshot(snapshot: dict, task_id: str) -> tuple[str | None, dict | None]:
+    for state_name in ("running", "queue", "done", "failed"):
+        for task in snapshot.get(state_name, []):
+            if task.get("id") == task_id:
+                return state_name, task
+    return None, None
+
+
+def _log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
+    state_name, task = _find_task_in_snapshot(snapshot, task_id)
+    if not task:
+        return [f"Task metadata unavailable for {task_id}."]
+
+    gpu = task.get("gpu_index")
+    gpu_value = str(gpu) if gpu is not None else "(assigned at start)"
+    scheduler_env = {
+        "CUDA_VISIBLE_DEVICES": gpu_value,
+        "GPU_SCHEDULER_GPU_INDEX": gpu_value,
+        "GPU_SCHEDULER_TASK_ID": task.get("id", task_id),
+    }
+    extra_env = task.get("env") or {}
+    if not isinstance(extra_env, dict):
+        extra_env = {}
+
+    return [
+        f"Task: {task.get('id', task_id)}  state={state_name or '?'}  script={task.get('script', '?')}",
+        f"Workdir: {task.get('workdir', str(Path.home()))}",
+        f"Scheduler env: {_format_env_pairs(scheduler_env)}",
+        f"Task env: {_format_env_pairs(extra_env)}",
+    ]
+
+
+def _read_log_tail(
+    task_id: str,
+    *,
+    max_bytes: int = LOG_TAIL_BYTES,
+    max_lines: int = LOG_TAIL_LINES,
+) -> tuple[bool, list[str], Path]:
+    """Read a bounded tail of a task log, decoding invalid bytes safely."""
+    log_path = LOGS_DIR / f"{task_id}.log"
+    if not log_path.exists():
+        return False, [f"No log yet for task {task_id}.", f"Expected: {log_path}"], log_path
+
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            data = fh.read()
+    except OSError as exc:
+        return False, [f"Could not read log: {exc}"], log_path
+
+    if start > 0:
+        first_newline = data.find(b"\n")
+        if first_newline != -1:
+            data = data[first_newline + 1 :]
+
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if not lines:
+        lines = ["(log is empty)"]
+    return True, lines[-max_lines:], log_path
+
+
+def _watch_history_limit(value: int | None) -> int | None:
+    return None if value is None else value
+
+
+def _watch_refresh_interval(snapshot: dict) -> float:
+    cfg = snapshot.get("config") or {}
+    try:
+        return max(0.5, float(cfg.get("poll_interval", 1.0)))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def print_status(args) -> bool:
+    """Print human-readable status. Returns True if dispatcher is running."""
+    done_limit = 5 if args.done is None else args.done
+    failed_limit = 5 if args.failed is None else args.failed
+    snapshot = _load_status_snapshot(done_limit=done_limit, failed_limit=failed_limit)
+    running = snapshot["dispatcher"]["running"]
+    pid = snapshot["dispatcher"]["pid"]
+
+    # -- Header ----------------------------------------------------------------
+    if running:
+        print(colour("● Dispatcher running", GREEN, BOLD) + f"  (PID {pid})")
+    else:
+        print(colour("○ Dispatcher stopped", RED, BOLD))
+
+    cfg = snapshot["config"]
+    if snapshot["config_error"]:
+        if cfg:
+            print(colour(f"  {snapshot['config_error']}", RED))
+        else:
+            print(colour("  (not initialised - run: gpu-scheduler init --gpus ...)", YELLOW))
         return running
 
-    # ── Running tasks ─────────────────────────────────────────────────────────
-    rtasks = list_tasks(RUNNING_DIR)
+    gpus = cfg["gpu_indices"]
+    tpg = cfg.get("tasks_per_gpu", 1)
+    print(f"  GPUs owned     : {gpus}")
+    print(f"  Tasks per GPU  : {tpg}")
+    print(f"  Warmup         : {cfg['warmup_gb']} GB per idle GPU")
+    print(f"  Ready check    : {cfg.get('gpu_ready_free_frac', 0):.2f} free, {cfg.get('gpu_ready_timeout', 0)}s")
+
+    # -- Running tasks ---------------------------------------------------------
+    rtasks = snapshot["running"]
     print()
     if rtasks:
-        # Group by GPU index for slot-aware display
-        from collections import defaultdict
         by_gpu: dict = defaultdict(list)
-        for t in rtasks:
-            by_gpu[t.get("gpu_index", "?")].append(t)
+        for task in rtasks:
+            by_gpu[task.get("gpu_index", "?")].append(task)
 
-        total_slots = len(gpus) * tpg
-        used_slots  = len(rtasks)
+        total_slots = snapshot["slots"]["total"]
+        used_slots = snapshot["slots"]["used"]
         print(colour(f"  ▶ Running ({used_slots}/{total_slots} slots)", GREEN, BOLD))
-        for gpu_idx in sorted(by_gpu.keys(), key=lambda x: (x != "?", x)):
+        for gpu_idx in sorted(by_gpu.keys(), key=_gpu_sort_key):
             gpu_tasks = by_gpu[gpu_idx]
-            slot_str  = f"{len(gpu_tasks)}/{tpg}"
+            slot_str = f"{len(gpu_tasks)}/{tpg}"
             print(f"    GPU {gpu_idx} [{slot_str}]")
-            for t in gpu_tasks:
-                age  = _age(t.get("start_time", ""))
-                name = Path(t.get("script", "?")).name
-                tid  = t["id"]
+            for task in gpu_tasks:
+                age = _age(task.get("start_time", ""))
+                name = _task_name(task)
+                tid = task["id"]
                 print(f"      {colour(tid, CYAN)}  {name}  ({age})")
     else:
         print(colour("  ▶ No running tasks", GREY))
 
-    # ── Pending queue ─────────────────────────────────────────────────────────
-    qtasks = sorted_queue(list_tasks(QUEUE_DIR))
+    # -- Pending queue ---------------------------------------------------------
+    qtasks = snapshot["queue"]
     print()
     if qtasks:
-        done_ids   = task_ids_in(DONE_DIR)
-        failed_ids = task_ids_in(FAILED_DIR)
-        known_ids  = task_ids_in_all_state_dirs()
-        print(colour(f"  ⏳ Queue ({len(qtasks)} task{'s' if len(qtasks)!=1 else ''})", YELLOW, BOLD))
+        done_ids = snapshot["done_ids"]
+        failed_ids = snapshot["failed_ids"]
+        known_ids = snapshot["known_ids"]
+        print(colour(f"  ⏳ Queue ({len(qtasks)} task{'s' if len(qtasks) != 1 else ''})", YELLOW, BOLD))
         limit = None if args.queue else 10
-        for i, t in enumerate(qtasks):
+        for i, task in enumerate(qtasks):
             if limit and i >= limit:
                 print(f"    ... and {len(qtasks) - limit} more (use --queue to show all)")
                 break
-            age  = _age(t.get("enqueue_time", ""))
-            name = Path(t.get("script", "?")).name
-            prio = t.get("priority", 0)
+            age = _age(task.get("enqueue_time", ""))
+            name = _task_name(task)
+            prio = task.get("priority", 0)
             pstr = f" [p={prio}]" if prio != 0 else ""
-            deps = t.get("depends_on") or []
+            dep_label = _queue_dep_label(task, done_ids, failed_ids, known_ids)
             dstr = ""
-            if deps:
-                pending = [d for d in deps if d not in done_ids]
-                missing = [d for d in deps if d not in known_ids]
-                if any(d in failed_ids for d in deps):
-                    dstr = colour(" [dep FAILED]", RED)
-                elif missing:
-                    dstr = colour(" [dep missing]", RED)
-                elif pending:
-                    dstr = colour(f" [waiting on {len(pending)}/{len(deps)} dep]", YELLOW)
+            if dep_label:
+                if "FAILED" in dep_label or "missing" in dep_label:
+                    dstr = colour(f" [{dep_label}]", RED)
+                elif "waiting" in dep_label:
+                    dstr = colour(f" [{dep_label}]", YELLOW)
                 else:
-                    dstr = colour(" [deps ready]", GREEN)
-            print(f"    {i+1:>3}. {colour(t['id'], CYAN)}{pstr}{dstr}  {name}  ({age})")
+                    dstr = colour(f" [{dep_label}]", GREEN)
+            print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{dstr}  {name}  ({age})")
     else:
         print(colour("  ⏳ Queue empty", GREY))
 
-    # ── Recent done ───────────────────────────────────────────────────────────
-    n_done = args.done
+    # -- Recent done -----------------------------------------------------------
+    n_done = done_limit
     if n_done > 0:
-        dtasks = sorted(list_tasks(DONE_DIR),
-                        key=lambda t: t.get("end_time", ""), reverse=True)[:n_done]
         print()
-        if dtasks:
+        if snapshot["done"]:
             print(colour(f"  ✓ Recent done (last {n_done})", GREEN))
-            for t in dtasks:
-                age  = _age(t.get("end_time", ""))
-                name = Path(t.get("script", "?")).name
-                print(f"    {colour(t['id'], GREY)}  {name}  ({age})")
+            for task in snapshot["done"]:
+                age = _age(task.get("end_time", ""))
+                name = _task_name(task)
+                print(f"    {colour(task['id'], GREY)}  {name}  ({age})")
 
-    # ── Recent failures ───────────────────────────────────────────────────────
-    n_fail = args.failed
-    if n_fail > 0:
-        ftasks = sorted(list_tasks(FAILED_DIR),
-                        key=lambda t: t.get("end_time", ""), reverse=True)[:n_fail]
-        if ftasks:
-            print()
-            print(colour(f"  ✗ Recent failures (last {n_fail})", RED))
-            for t in ftasks:
-                age  = _age(t.get("end_time", ""))
-                name = Path(t.get("script", "?")).name
-                rc   = t.get("returncode", "?")
-                note = t.get("failure_note", "")
-                line = f"    {colour(t['id'], RED)}  rc={rc}  {name}  ({age})"
-                if note:
-                    line += f"  [{note}]"
-                print(line)
+    # -- Recent failures -------------------------------------------------------
+    n_fail = failed_limit
+    if n_fail > 0 and snapshot["failed"]:
+        print()
+        print(colour(f"  ✗ Recent failures (last {n_fail})", RED))
+        for task in snapshot["failed"]:
+            age = _age(task.get("end_time", ""))
+            name = _task_name(task)
+            rc = task.get("returncode", "?")
+            note = task.get("failure_note", "")
+            line = f"    {colour(task['id'], RED)}  rc={rc}  {name}  ({age})"
+            if note:
+                line += f"  [{note}]"
+            print(line)
 
     print()
     return running
@@ -186,7 +474,7 @@ def print_status(args) -> bool:
 def print_json_status() -> bool:
     """Print machine-readable JSON status."""
     running = is_dispatcher_running()
-    pid     = read_dispatcher_pid()
+    pid = read_dispatcher_pid()
 
     try:
         cfg = validate_config(load_config())
@@ -195,31 +483,480 @@ def print_json_status() -> bool:
     except ValueError as exc:
         cfg = {"error": str(exc)}
 
-    def _clean(tasks):
-        return [{k: v for k, v in t.items() if not k.startswith("_")}
-                for t in tasks]
-
-    rtasks  = _clean(list_tasks(RUNNING_DIR))
-    gpus    = cfg.get("gpu_indices", [])
-    tpg     = cfg.get("tasks_per_gpu", 1)
+    rtasks = _clean(list_tasks(RUNNING_DIR))
+    gpus = cfg.get("gpu_indices", [])
+    tpg = cfg.get("tasks_per_gpu", 1)
     out = {
         "dispatcher": {
-            "running":      running,
-            "pid":          pid,
+            "running": running,
+            "pid": pid,
         },
-        "config":  cfg,
+        "config": cfg,
         "slots": {
-            "total":    len(gpus) * tpg,
-            "used":     len(rtasks),
-            "free":     len(gpus) * tpg - len(rtasks),
+            "total": len(gpus) * tpg,
+            "used": len(rtasks),
+            "free": len(gpus) * tpg - len(rtasks),
         },
-        "queue":   _clean(sorted_queue(list_tasks(QUEUE_DIR))),
+        "queue": _clean(sorted_queue(list_tasks(QUEUE_DIR))),
         "running": rtasks,
-        "done":    _clean(list_tasks(DONE_DIR)),
-        "failed":  _clean(list_tasks(FAILED_DIR)),
+        "done": _clean(list_tasks(DONE_DIR)),
+        "failed": _clean(list_tasks(FAILED_DIR)),
     }
     print(json_mod.dumps(out, indent=2))
     return running
+
+
+def _watch_task_rows(snapshot: dict) -> list[dict]:
+    rows: list[dict] = []
+
+    def add_header(label: str, count: int) -> None:
+        rows.append({"kind": "header", "label": f"{label} ({count})"})
+
+    def add_task(state: str, task: dict, text: str) -> None:
+        rows.append({
+            "kind": "task",
+            "state": state,
+            "task": task,
+            "id": task.get("id", ""),
+            "text": text,
+        })
+
+    running = snapshot["running"]
+    add_header("Running", len(running))
+    for task in running:
+        add_task(
+            "running",
+            task,
+            f"RUN  {task.get('id', '?')}  GPU {task.get('gpu_index', '?')}  "
+            f"pid={task.get('pid', '?')}  {_task_name(task)}  {_age(task.get('start_time', ''))}",
+        )
+
+    queue = snapshot["queue"]
+    done_ids = snapshot["done_ids"]
+    failed_ids = snapshot["failed_ids"]
+    known_ids = snapshot["known_ids"]
+    add_header("Queue", len(queue))
+    for task in queue:
+        prio = task.get("priority", 0)
+        dep = _queue_dep_label(task, done_ids, failed_ids, known_ids)
+        dep_text = f"  [{dep}]" if dep else ""
+        prio_text = f"p={prio}" if prio != 0 else "p=0"
+        add_task(
+            "queue",
+            task,
+            f"QUE  {task.get('id', '?')}  {prio_text}  "
+            f"{_task_name(task)}  {_age(task.get('enqueue_time', ''))}{dep_text}",
+        )
+
+    done = snapshot["done"]
+    add_header("Done", len(done))
+    for task in done:
+        add_task(
+            "done",
+            task,
+            f"DONE {task.get('id', '?')}  {_task_name(task)}  {_age(task.get('end_time', ''))}",
+        )
+
+    failed = snapshot["failed"]
+    add_header("Failed", len(failed))
+    for task in failed:
+        note = task.get("failure_note", "")
+        note_text = f"  {note}" if note else ""
+        add_task(
+            "failed",
+            task,
+            f"FAIL {task.get('id', '?')}  rc={task.get('returncode', '?')}  "
+            f"{_task_name(task)}  {_age(task.get('end_time', ''))}{note_text}",
+        )
+
+    return rows
+
+
+def _selectable_rows(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if row.get("kind") == "task"]
+
+
+def _selected_display_index(rows: list[dict], selected_task_id: str | None) -> int | None:
+    for idx, row in enumerate(rows):
+        if row.get("kind") == "task" and row.get("id") == selected_task_id:
+            return idx
+    return None
+
+
+def _sync_watch_selection(state, rows: list[dict]) -> None:
+    selectable = _selectable_rows(rows)
+    if not selectable:
+        state.selected_index = 0
+        state.selected_task_id = None
+        return
+
+    if state.selected_task_id:
+        for idx, row in enumerate(selectable):
+            if row.get("id") == state.selected_task_id:
+                state.selected_index = idx
+                return
+
+    state.selected_index = min(state.selected_index, len(selectable) - 1)
+    state.selected_task_id = selectable[state.selected_index].get("id")
+
+
+class _WatchState:
+    def __init__(self) -> None:
+        self.mode = "list"
+        self.selected_index = 0
+        self.selected_task_id: str | None = None
+        self.log_task_id: str | None = None
+        self.list_scroll = 0
+        self.log_scroll = 0
+        self.log_follow = True
+        self.snapshot: dict | None = None
+        self.last_running = False
+
+
+def _curses_attrs(curses):
+    attrs = {"normal": 0}
+    if curses.has_colors():
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_GREEN, -1)
+            curses.init_pair(2, curses.COLOR_YELLOW, -1)
+            curses.init_pair(3, curses.COLOR_RED, -1)
+            curses.init_pair(4, curses.COLOR_CYAN, -1)
+            curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(6, curses.COLOR_WHITE, -1)
+            attrs.update({
+                "green": curses.color_pair(1),
+                "yellow": curses.color_pair(2),
+                "red": curses.color_pair(3),
+                "cyan": curses.color_pair(4),
+                "selected": curses.color_pair(5) | curses.A_BOLD,
+                "muted": curses.color_pair(6),
+            })
+            attrs["bold"] = curses.A_BOLD
+            return attrs
+        except curses.error:
+            pass
+    attrs.update({
+        "green": curses.A_BOLD,
+        "yellow": curses.A_BOLD,
+        "red": curses.A_BOLD,
+        "cyan": curses.A_BOLD,
+        "selected": curses.A_REVERSE,
+        "muted": 0,
+    })
+    attrs["bold"] = curses.A_BOLD
+    return attrs
+
+
+def _add_text(screen, y: int, x: int, text: str, width: int, attr: int = 0) -> None:
+    if width <= 0:
+        return
+    try:
+        screen.addnstr(y, x, _fit(text, width), width, attr)
+    except Exception:
+        pass
+
+
+def _draw_gpu_line(screen, y: int, width: int, gpu_idx: int, slots_used: int, slots_total: int, metric: dict) -> None:
+    util = metric.get("gpu_util")
+    mem_used = metric.get("mem_used")
+    mem_total = metric.get("mem_total")
+    mem_free = metric.get("mem_free")
+    util_ratio = None if util is None else util / 100
+    mem_ratio = None
+    if mem_used is not None and mem_total:
+        mem_ratio = mem_used / mem_total
+
+    util_text = "--%" if util is None else f"{util:3d}%"
+    mem_text = f"{_mib_to_gib(mem_used)}/{_mib_to_gib(mem_total)} GB"
+    free_text = f"{_mib_to_gib(mem_free)} GB free"
+    line = (
+        f"GPU {gpu_idx:<3} slots {slots_used}/{slots_total}  "
+        f"util {_render_bar(util_ratio, 10)} {util_text}  "
+        f"mem {_render_bar(mem_ratio, 14)} {mem_text}  {free_text}"
+    )
+    _add_text(screen, y, 0, line, width)
+
+
+def _draw_watch_header(screen, snapshot: dict, attrs: dict, width: int) -> int:
+    dispatcher = snapshot["dispatcher"]
+    cfg = snapshot["config"]
+    if dispatcher["running"]:
+        status = f"Dispatcher running (PID {dispatcher['pid']})"
+        status_attr = attrs["green"] | attrs["bold"]
+    else:
+        status = "Dispatcher stopped"
+        status_attr = attrs["red"] | attrs["bold"]
+    stamp = snapshot["timestamp"].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    _add_text(screen, 0, 0, f"gpu-status --watch  {status}", width, status_attr)
+    _add_text(screen, 0, max(0, width - len(stamp) - 1), stamp, len(stamp) + 1, attrs["muted"])
+
+    if snapshot["config_error"]:
+        _add_text(screen, 1, 0, snapshot["config_error"], width, attrs["yellow"])
+        return 3
+
+    gpus = cfg.get("gpu_indices", [])
+    tpg = cfg.get("tasks_per_gpu", 1)
+    slots = snapshot["slots"]
+    summary = (
+        f"GPUs {gpus}  slots {slots['used']}/{slots['total']}  "
+        f"tasks_per_gpu {tpg}  refresh {_watch_refresh_interval(snapshot):.1f}s"
+    )
+    _add_text(screen, 1, 0, summary, width, attrs["muted"])
+
+    by_gpu: dict[int, int] = defaultdict(int)
+    for task in snapshot["running"]:
+        try:
+            by_gpu[int(task.get("gpu_index"))] += 1
+        except (TypeError, ValueError):
+            pass
+
+    y = 2
+    metrics = snapshot.get("gpu_metrics") or {}
+    for gpu_idx in gpus:
+        _draw_gpu_line(screen, y, width, gpu_idx, by_gpu.get(gpu_idx, 0), tpg, metrics.get(gpu_idx, _unknown_gpu_metric(gpu_idx)))
+        y += 1
+    return y + 1
+
+
+def _draw_help(screen, height: int, width: int, mode: str, attrs: dict) -> None:
+    if mode == "log":
+        help_text = "Enter/Space: back  PgUp/PgDn: scroll  End: follow  q/Esc: quit"
+    else:
+        help_text = "Up/Down/j/k: select  Left/Right: section  Enter/Space: log  PgUp/PgDn Home/End: jump  q/Esc: quit"
+    _add_text(screen, height - 1, 0, help_text, width, attrs["muted"])
+
+
+def _draw_list_view(screen, snapshot: dict, state: _WatchState, attrs: dict, start_y: int, height: int, width: int) -> None:
+    rows = _watch_task_rows(snapshot)
+    _sync_watch_selection(state, rows)
+    display_idx = _selected_display_index(rows, state.selected_task_id)
+    visible_height = max(1, height - start_y - 1)
+
+    if display_idx is not None:
+        if display_idx < state.list_scroll:
+            state.list_scroll = display_idx
+        elif display_idx >= state.list_scroll + visible_height:
+            state.list_scroll = display_idx - visible_height + 1
+    state.list_scroll = max(0, min(state.list_scroll, max(0, len(rows) - visible_height)))
+
+    y = start_y
+    for idx, row in enumerate(rows[state.list_scroll : state.list_scroll + visible_height], start=state.list_scroll):
+        if row["kind"] == "header":
+            _add_text(screen, y, 0, row["label"], width, attrs["bold"])
+        else:
+            attr = 0
+            state_name = row.get("state")
+            if state_name == "running":
+                attr = attrs["green"]
+            elif state_name == "queue":
+                task = row.get("task") or {}
+                if _queue_dep_is_waiting(task, snapshot["done_ids"], snapshot["failed_ids"], snapshot["known_ids"]):
+                    attr = attrs["yellow"]
+            elif state_name == "failed":
+                attr = attrs["red"]
+            elif state_name == "done":
+                attr = attrs["cyan"]
+            if row.get("id") == state.selected_task_id:
+                attr = attrs["selected"]
+            _add_text(screen, y, 0, row["text"], width, attr)
+        y += 1
+
+    if not _selectable_rows(rows):
+        _add_text(screen, start_y, 0, "No tasks in running, queue, failed, or done.", width, attrs["muted"])
+
+
+def _draw_log_view(screen, snapshot: dict, state: _WatchState, attrs: dict, start_y: int, height: int, width: int) -> None:
+    task_id = state.log_task_id or state.selected_task_id
+    if not task_id:
+        _add_text(screen, start_y, 0, "No task selected.", width, attrs["muted"])
+        return
+
+    exists, lines, log_path = _read_log_tail(task_id)
+    detail_lines = _log_detail_lines(snapshot, task_id)
+    max_detail_lines = max(0, height - start_y - 5)
+    if len(detail_lines) > max_detail_lines:
+        detail_lines = detail_lines[:max_detail_lines]
+
+    log_start_y = start_y + 2 + len(detail_lines)
+    visible_height = max(1, height - log_start_y - 1)
+    max_top = max(0, len(lines) - visible_height)
+    if state.log_follow:
+        state.log_scroll = max_top
+    else:
+        state.log_scroll = max(0, min(state.log_scroll, max_top))
+
+    status = "following" if state.log_follow else "paused"
+    title_attr = attrs["green"] if exists else attrs["yellow"]
+    _add_text(screen, start_y, 0, f"Log: {task_id}  ({status})", width, title_attr | attrs["bold"])
+    _add_text(screen, start_y + 1, 0, str(log_path), width, attrs["muted"])
+
+    y = start_y + 2
+    for detail in detail_lines:
+        _add_text(screen, y, 0, detail, width, attrs["muted"])
+        y += 1
+
+    for line in lines[state.log_scroll : state.log_scroll + visible_height]:
+        _add_text(screen, y, 0, line, width)
+        y += 1
+
+
+def _move_selection(state: _WatchState, rows: list[dict], delta: int) -> None:
+    selectable = _selectable_rows(rows)
+    if not selectable:
+        state.selected_index = 0
+        state.selected_task_id = None
+        return
+    state.selected_index = min(max(0, state.selected_index + delta), len(selectable) - 1)
+    state.selected_task_id = selectable[state.selected_index].get("id")
+
+
+def _jump_selection(state: _WatchState, rows: list[dict], index: int) -> None:
+    selectable = _selectable_rows(rows)
+    if not selectable:
+        state.selected_index = 0
+        state.selected_task_id = None
+        return
+    state.selected_index = min(max(0, index), len(selectable) - 1)
+    state.selected_task_id = selectable[state.selected_index].get("id")
+
+
+def _jump_section(state: _WatchState, rows: list[dict], direction: int) -> None:
+    selectable = _selectable_rows(rows)
+    if not selectable:
+        state.selected_index = 0
+        state.selected_task_id = None
+        return
+
+    _sync_watch_selection(state, rows)
+    current_index = min(max(0, state.selected_index), len(selectable) - 1)
+    current_state = selectable[current_index].get("state")
+    scan = (
+        range(current_index + 1, len(selectable))
+        if direction > 0
+        else range(current_index - 1, -1, -1)
+    )
+
+    target_state = None
+    for idx in scan:
+        candidate_state = selectable[idx].get("state")
+        if candidate_state != current_state:
+            target_state = candidate_state
+            break
+    if target_state is None:
+        return
+
+    for idx, row in enumerate(selectable):
+        if row.get("state") == target_state:
+            state.selected_index = idx
+            state.selected_task_id = row.get("id")
+            return
+
+
+def _watch_loop(screen, args) -> bool:
+    import curses
+
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    screen.nodelay(False)
+    screen.timeout(100)
+    attrs = _curses_attrs(curses)
+    state = _WatchState()
+    next_refresh = 0.0
+
+    done_limit = _watch_history_limit(args.done)
+    failed_limit = _watch_history_limit(args.failed)
+
+    while True:
+        start_y = 0
+        now = time.monotonic()
+        if state.snapshot is None or now >= next_refresh:
+            state.snapshot = _load_status_snapshot(
+                done_limit=done_limit,
+                failed_limit=failed_limit,
+                include_gpu_metrics=True,
+            )
+            state.last_running = state.snapshot["dispatcher"]["running"]
+            next_refresh = now + _watch_refresh_interval(state.snapshot)
+
+        height, width = screen.getmaxyx()
+        screen.erase()
+        if height < 8 or width < 50:
+            _add_text(screen, 0, 0, "Terminal too small for gpu-status --watch.", width, attrs["yellow"])
+            _draw_help(screen, height, width, state.mode, attrs)
+            screen.refresh()
+        else:
+            start_y = _draw_watch_header(screen, state.snapshot, attrs, width)
+            if state.mode == "log":
+                _draw_log_view(screen, state.snapshot, state, attrs, start_y, height, width)
+            else:
+                _draw_list_view(screen, state.snapshot, state, attrs, start_y, height, width)
+            _draw_help(screen, height, width, state.mode, attrs)
+            screen.refresh()
+
+        try:
+            key = screen.getch()
+        except KeyboardInterrupt:
+            break
+        if key == -1:
+            continue
+        if key in (ord("q"), 27, 3):
+            break
+
+        if state.mode == "log":
+            visible_height = max(1, height - start_y - 3)
+            if key in (ord("\n"), ord("\r"), ord(" ")):
+                state.mode = "list"
+                state.log_follow = True
+            elif key == curses.KEY_PPAGE:
+                state.log_follow = False
+                state.log_scroll = max(0, state.log_scroll - visible_height)
+            elif key == curses.KEY_NPAGE:
+                state.log_scroll += visible_height
+                state.log_follow = False
+            elif key == curses.KEY_HOME:
+                state.log_follow = False
+                state.log_scroll = 0
+            elif key == curses.KEY_END:
+                state.log_follow = True
+            continue
+
+        rows = _watch_task_rows(state.snapshot)
+        _sync_watch_selection(state, rows)
+        page = max(1, height - start_y - 2)
+        if key in (curses.KEY_DOWN, ord("j")):
+            _move_selection(state, rows, 1)
+        elif key in (curses.KEY_UP, ord("k")):
+            _move_selection(state, rows, -1)
+        elif key == curses.KEY_RIGHT:
+            _jump_section(state, rows, 1)
+        elif key == curses.KEY_LEFT:
+            _jump_section(state, rows, -1)
+        elif key == curses.KEY_NPAGE:
+            _move_selection(state, rows, page)
+        elif key == curses.KEY_PPAGE:
+            _move_selection(state, rows, -page)
+        elif key == curses.KEY_HOME:
+            _jump_selection(state, rows, 0)
+        elif key == curses.KEY_END:
+            _jump_selection(state, rows, len(_selectable_rows(rows)) - 1)
+        elif key in (ord("\n"), ord("\r"), ord(" ")):
+            if state.selected_task_id:
+                state.log_task_id = state.selected_task_id
+                state.mode = "log"
+                state.log_follow = True
+                state.log_scroll = 0
+
+    return state.last_running
+
+
+def run_watch(args) -> bool:
+    import curses
+
+    return curses.wrapper(lambda screen: _watch_loop(screen, args))
 
 
 def main() -> None:
@@ -229,15 +966,23 @@ def main() -> None:
     )
     parser.add_argument("--queue", action="store_true",
                         help="Show full queue (no truncation).")
-    parser.add_argument("--done", type=int, default=5, metavar="N",
-                        help="Number of recent done tasks to show (default: 5).")
-    parser.add_argument("--failed", type=int, default=5, metavar="N",
-                        help="Number of recent failed tasks to show (default: 5).")
+    parser.add_argument("--done", type=int, default=None, metavar="N",
+                        help="Number of recent done tasks to show (default: 5; all in watch).")
+    parser.add_argument("--failed", type=int, default=None, metavar="N",
+                        help="Number of recent failed tasks to show (default: 5; all in watch).")
     parser.add_argument("--json", action="store_true",
                         help="Emit machine-readable JSON.")
+    parser.add_argument("--watch", action="store_true",
+                        help="Open an interactive persistent status display.")
     args = parser.parse_args()
 
-    if args.json:
+    if args.watch and args.json:
+        parser.error("--watch and --json are incompatible")
+    if args.watch:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("--watch requires an interactive terminal")
+        ok = run_watch(args)
+    elif args.json:
         ok = print_json_status()
     else:
         ok = print_status(args)

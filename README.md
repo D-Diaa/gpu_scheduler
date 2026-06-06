@@ -23,6 +23,8 @@ dependencies, and safe recovery across dispatcher restarts.
 - Durable task state across dispatcher restarts.
 - Singleton dispatcher lock to prevent double scheduling.
 - Human-readable and JSON status output.
+- Interactive `gpu-status --watch` view with GPU utilization/memory bars and
+  selectable task log tailing.
 
 ## Requirements
 
@@ -92,6 +94,7 @@ Check status:
 
 ```bash
 gpu-status
+gpu-status --watch
 gpu-status --json
 ```
 
@@ -190,10 +193,19 @@ Inspect current state:
 
 ```bash
 gpu-status
+gpu-status --watch
 gpu-status --queue
 gpu-status --done 20 --failed 20
 gpu-status --json
 ```
+
+`gpu-status --watch` opens a persistent terminal UI. It shows compute and memory
+bars for each managed GPU, scheduler slot usage, and grouped task lists for
+running, queued, completed, and failed tasks. Use Up/Down or `j`/`k` to move,
+Left/Right to jump between sections, Enter or Space to tail the selected task
+log, Enter or Space again to return, and `q` or Esc to quit. Queue rows waiting
+on dependencies are highlighted; other queued rows are left neutral. The log
+view also shows the scheduler-provided environment and task-specific env vars.
 
 The JSON output is intended for scripting.
 

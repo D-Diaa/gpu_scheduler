@@ -1,0 +1,306 @@
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class GpuStatusWatchHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.sched = self.home / ".gpu-scheduler"
+        self.lib = self.sched / "lib"
+        self.fakebin = self.home / "fakebin"
+        self.fakebin.mkdir(parents=True)
+        for name in ("queue", "running", "done", "failed", "logs", "exit-codes", "lib"):
+            (self.sched / name).mkdir(parents=True, exist_ok=True)
+        for src in (REPO / "src").glob("*.py"):
+            shutil.copy2(src, self.lib / src.name)
+
+        self.old_home = os.environ.get("HOME")
+        self.old_path = os.environ.get("PATH", "")
+        self.old_common = sys.modules.pop("common", None)
+        os.environ["HOME"] = str(self.home)
+        os.environ["PATH"] = self.old_path
+        self.module_name = f"gpu_status_under_test_{id(self)}"
+        self.status = self._load_status_module()
+
+    def tearDown(self):
+        sys.modules.pop(self.module_name, None)
+        sys.modules.pop("common", None)
+        if self.old_common is not None:
+            sys.modules["common"] = self.old_common
+        if self.old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self.old_home
+        os.environ["PATH"] = self.old_path
+        self.tmp.cleanup()
+
+    def _load_status_module(self):
+        loader = SourceFileLoader(self.module_name, str(REPO / "bin" / "gpu-status"))
+        spec = importlib.util.spec_from_loader(self.module_name, loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[self.module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    def write_config(self):
+        cfg = {
+            "gpu_indices": [0, 1],
+            "warmup_gb": 0.0,
+            "poll_interval": 0.2,
+            "tasks_per_gpu": 2,
+            "gpu_ready_free_frac": 0.0,
+            "gpu_ready_timeout": 0.0,
+        }
+        (self.sched / "config.json").write_text(json.dumps(cfg) + "\n")
+
+    def write_task(self, state: str, task_id: str, **fields):
+        task = {
+            "id": task_id,
+            "script": f"/work/{task_id}.sh",
+            "workdir": "/work",
+            "env": {},
+            **fields,
+        }
+        (self.sched / state / f"{task_id}.json").write_text(json.dumps(task) + "\n")
+
+    def test_parse_nvidia_smi_gpu_metrics(self):
+        parsed = self.status._parse_nvidia_smi_gpu_metrics(
+            "0, 45, 1024, 8192, 7168\n"
+            "1, [Not Supported], 0, 16384, 16384\n"
+            "bad line\n"
+        )
+
+        self.assertEqual(parsed[0]["gpu_util"], 45)
+        self.assertEqual(parsed[0]["mem_used"], 1024)
+        self.assertEqual(parsed[0]["mem_total"], 8192)
+        self.assertIsNone(parsed[1]["gpu_util"])
+        self.assertEqual(parsed[1]["mem_free"], 16384)
+
+    def test_query_gpu_metrics_uses_fake_nvidia_smi(self):
+        fake_smi = self.fakebin / "nvidia-smi"
+        fake_smi.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '0, 42, 2048, 8192, 6144\\n1, 7, 1024, 4096, 3072\\n'\n"
+        )
+        fake_smi.chmod(0o755)
+        os.environ["PATH"] = f"{self.fakebin}:{self.old_path}"
+
+        metrics = self.status._query_gpu_metrics([0, 1])
+
+        self.assertEqual(metrics[0]["gpu_util"], 42)
+        self.assertEqual(metrics[0]["mem_used"], 2048)
+        self.assertEqual(metrics[1]["gpu_util"], 7)
+        self.assertEqual(metrics[1]["mem_total"], 4096)
+
+    def test_query_gpu_metrics_returns_unknown_when_nvidia_smi_missing_or_failed(self):
+        os.environ["PATH"] = str(self.fakebin)
+        missing = self.status._query_gpu_metrics([2])
+        self.assertIsNone(missing[2]["gpu_util"])
+        self.assertIsNone(missing[2]["mem_total"])
+
+        fake_smi = self.fakebin / "nvidia-smi"
+        fake_smi.write_text("#!/usr/bin/env bash\nexit 9\n")
+        fake_smi.chmod(0o755)
+        failed = self.status._query_gpu_metrics([3])
+        self.assertIsNone(failed[3]["gpu_util"])
+        self.assertIsNone(failed[3]["mem_free"])
+
+    def test_read_log_tail_handles_missing_large_and_invalid_utf8_logs(self):
+        exists, lines, path = self.status._read_log_tail("missing")
+        self.assertFalse(exists)
+        self.assertIn("No log yet", lines[0])
+        self.assertTrue(str(path).endswith("missing.log"))
+
+        log = self.sched / "logs" / "large.log"
+        log.write_text("\n".join(f"line {i}" for i in range(100)) + "\n")
+        exists, lines, _ = self.status._read_log_tail("large", max_bytes=80, max_lines=10)
+        self.assertTrue(exists)
+        self.assertIn("line 99", lines[-1])
+        self.assertNotIn("line 0", lines)
+        self.assertLessEqual(len(lines), 10)
+
+        bad = self.sched / "logs" / "bad.log"
+        bad.write_bytes(b"ok\nbad:\xff\n")
+        exists, lines, _ = self.status._read_log_tail("bad")
+        self.assertTrue(exists)
+        self.assertIn("bad:\ufffd", lines)
+
+    def test_watch_snapshot_orders_tasks_and_limits_history(self):
+        self.write_config()
+        self.write_task("running", "run_gpu1", start_time="2026-06-06T00:01:00+00:00", gpu_index=1, pid=11)
+        self.write_task("running", "run_gpu0", start_time="2026-06-06T00:02:00+00:00", gpu_index=0, pid=10)
+
+        self.write_task("queue", "queue_low", priority=10, enqueue_time="2026-06-06T00:00:00+00:00")
+        self.write_task("queue", "queue_fifo", priority=0, enqueue_time="2026-06-06T00:01:00+00:00")
+        self.write_task("queue", "queue_high", priority=-1, enqueue_time="2026-06-06T00:02:00+00:00")
+
+        self.write_task("done", "done_old", end_time="2026-06-06T00:01:00+00:00", returncode=0)
+        self.write_task("done", "done_new", end_time="2026-06-06T00:03:00+00:00", returncode=0)
+        self.write_task("failed", "failed_old", end_time="2026-06-06T00:01:00+00:00", returncode=1)
+        self.write_task("failed", "failed_new", end_time="2026-06-06T00:04:00+00:00", returncode=2)
+
+        snapshot = self.status._load_status_snapshot(
+            done_limit=1,
+            failed_limit=1,
+            include_gpu_metrics=False,
+        )
+
+        self.assertEqual([t["id"] for t in snapshot["running"]], ["run_gpu0", "run_gpu1"])
+        self.assertEqual([t["id"] for t in snapshot["queue"]], ["queue_high", "queue_fifo", "queue_low"])
+        self.assertEqual([t["id"] for t in snapshot["done"]], ["done_new"])
+        self.assertEqual([t["id"] for t in snapshot["failed"]], ["failed_new"])
+        self.assertEqual(snapshot["slots"], {"total": 4, "used": 2, "free": 2})
+
+        all_history = self.status._load_status_snapshot(done_limit=None, failed_limit=None)
+        self.assertEqual([t["id"] for t in all_history["done"]], ["done_new", "done_old"])
+        self.assertEqual([t["id"] for t in all_history["failed"]], ["failed_new", "failed_old"])
+
+    def test_watch_section_jumps_follow_rendered_section_order(self):
+        snapshot = {
+            "running": [
+                {"id": "run1", "script": "/work/run.sh", "start_time": "", "gpu_index": 0, "pid": 10},
+            ],
+            "queue": [
+                {"id": "queue1", "script": "/work/q1.sh", "enqueue_time": "", "priority": 0},
+                {"id": "queue2", "script": "/work/q2.sh", "enqueue_time": "", "priority": 0},
+            ],
+            "done": [
+                {"id": "done1", "script": "/work/done.sh", "end_time": "", "returncode": 0},
+            ],
+            "failed": [
+                {"id": "failed1", "script": "/work/fail.sh", "end_time": "", "returncode": 1},
+            ],
+            "done_ids": set(),
+            "failed_ids": set(),
+            "known_ids": set(),
+        }
+        rows = self.status._watch_task_rows(snapshot)
+        selectable = self.status._selectable_rows(rows)
+        self.assertEqual(
+            [row["state"] for row in selectable],
+            ["running", "queue", "queue", "done", "failed"],
+        )
+
+        state = self.status._WatchState()
+        self.status._sync_watch_selection(state, rows)
+        self.assertEqual(state.selected_task_id, "run1")
+
+        self.status._jump_section(state, rows, 1)
+        self.assertEqual(state.selected_task_id, "queue1")
+        self.status._move_selection(state, rows, 1)
+        self.assertEqual(state.selected_task_id, "queue2")
+        self.status._jump_section(state, rows, 1)
+        self.assertEqual(state.selected_task_id, "done1")
+        self.status._jump_section(state, rows, 1)
+        self.assertEqual(state.selected_task_id, "failed1")
+        self.status._jump_section(state, rows, 1)
+        self.assertEqual(state.selected_task_id, "failed1")
+
+        self.status._jump_section(state, rows, -1)
+        self.assertEqual(state.selected_task_id, "done1")
+        self.status._jump_section(state, rows, -1)
+        self.assertEqual(state.selected_task_id, "queue1")
+        self.status._jump_section(state, rows, -1)
+        self.assertEqual(state.selected_task_id, "run1")
+        self.status._jump_section(state, rows, -1)
+        self.assertEqual(state.selected_task_id, "run1")
+
+    def test_watch_queue_rows_drop_index_and_move_dependency_status_to_end(self):
+        waiting = {
+            "id": "queue_wait",
+            "script": "/work/wait.sh",
+            "enqueue_time": "",
+            "priority": 0,
+            "depends_on": ["parent"],
+        }
+        ready = {
+            "id": "queue_ready",
+            "script": "/work/ready.sh",
+            "enqueue_time": "",
+            "priority": 0,
+            "depends_on": ["done_parent"],
+        }
+        snapshot = {
+            "running": [],
+            "queue": [waiting, ready],
+            "done": [],
+            "failed": [],
+            "done_ids": {"done_parent"},
+            "failed_ids": set(),
+            "known_ids": {"parent", "done_parent", "queue_wait", "queue_ready"},
+        }
+
+        rows = self.status._watch_task_rows(snapshot)
+        queue_rows = [row for row in rows if row.get("state") == "queue"]
+
+        self.assertNotIn("#1", queue_rows[0]["text"])
+        self.assertNotIn("#2", queue_rows[1]["text"])
+        self.assertTrue(queue_rows[0]["text"].endswith("[waiting 1/1 dep]"))
+        self.assertTrue(queue_rows[1]["text"].endswith("[deps ready]"))
+        self.assertTrue(
+            self.status._queue_dep_is_waiting(
+                waiting,
+                snapshot["done_ids"],
+                snapshot["failed_ids"],
+                snapshot["known_ids"],
+            )
+        )
+        self.assertFalse(
+            self.status._queue_dep_is_waiting(
+                ready,
+                snapshot["done_ids"],
+                snapshot["failed_ids"],
+                snapshot["known_ids"],
+            )
+        )
+
+    def test_log_detail_lines_show_scheduler_and_task_env(self):
+        snapshot = {
+            "running": [
+                {
+                    "id": "run_env",
+                    "script": "/work/run.sh",
+                    "workdir": "/work",
+                    "env": {"BATCH": "64", "MODEL": "best.pt"},
+                    "gpu_index": 3,
+                },
+            ],
+            "queue": [
+                {
+                    "id": "queue_env",
+                    "script": "/work/queue.sh",
+                    "workdir": "/queued",
+                    "env": {"MODE": "eval"},
+                },
+            ],
+            "done": [],
+            "failed": [],
+        }
+
+        running_lines = self.status._log_detail_lines(snapshot, "run_env")
+        self.assertIn("state=running", running_lines[0])
+        self.assertIn("Workdir: /work", running_lines[1])
+        self.assertIn("CUDA_VISIBLE_DEVICES=3", running_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_INDEX=3", running_lines[2])
+        self.assertIn("GPU_SCHEDULER_TASK_ID=run_env", running_lines[2])
+        self.assertEqual("Task env: BATCH=64  MODEL=best.pt", running_lines[3])
+
+        queued_lines = self.status._log_detail_lines(snapshot, "queue_env")
+        self.assertIn("state=queue", queued_lines[0])
+        self.assertIn("CUDA_VISIBLE_DEVICES=(assigned at start)", queued_lines[2])
+        self.assertEqual("Task env: MODE=eval", queued_lines[3])
+
+
+if __name__ == "__main__":
+    unittest.main()

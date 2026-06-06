@@ -222,6 +222,9 @@ gpu-scheduler nuke --yes    # skip the prompt
 # Human-readable status
 gpu-status
 
+# Persistent interactive status display with GPU utilization/memory bars
+gpu-status --watch
+
 # Show full queue (no truncation)
 gpu-status --queue
 
@@ -233,6 +236,15 @@ gpu-status --json
 ```
 
 `gpu-status` exits 0 if dispatcher is running, 1 if stopped.
+
+`gpu-status --watch` opens a persistent terminal UI. It shows per-managed-GPU
+compute utilization and memory bars, grouped task lists for running, queued,
+completed, and failed tasks, and lets the user select any task with Up/Down or
+`j`/`k`. Left/Right jumps between sections. Enter or Space tails the selected
+task log; Enter or Space again returns to the task list. Queue rows waiting on
+dependencies are highlighted; other queued rows are neutral. The log view also
+shows scheduler-provided environment variables and task-specific env vars. `q`
+or Esc exits.
 
 ---
 
