@@ -229,7 +229,16 @@ def resolve_task_id_prefix(task_id: str, directories=None) -> str:
 
 # ── Task state actions ────────────────────────────────────────────────────────
 
-QUEUE_TASK_KEYS = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on")
+QUEUE_TASK_KEYS = (
+    "id",
+    "script",
+    "workdir",
+    "env",
+    "priority",
+    "enqueue_time",
+    "depends_on",
+    "gpu_count",
+)
 
 
 def task_to_queue_record(task: dict, *, fresh_enqueue_time: bool = False) -> dict:

@@ -104,6 +104,62 @@ def _gpu_sort_key(value) -> tuple[int, int | str]:
         return (1, str(value))
 
 
+def _task_gpu_indices(task: dict) -> list[int]:
+    raw_indices = task.get("gpu_indices")
+    if isinstance(raw_indices, list) and raw_indices:
+        try:
+            return [int(idx) for idx in raw_indices]
+        except (TypeError, ValueError):
+            return []
+    gpu_idx = task.get("gpu_index")
+    if gpu_idx is None:
+        return []
+    try:
+        return [int(gpu_idx)]
+    except (TypeError, ValueError):
+        return []
+
+
+def _task_gpu_count(task: dict) -> int:
+    try:
+        return max(1, int(task.get("gpu_count", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _task_gpu_label(task: dict, *, pending: bool = False) -> str:
+    indices = _task_gpu_indices(task)
+    if indices:
+        joined = ",".join(str(idx) for idx in indices)
+        return ("GPUs " if len(indices) > 1 else "GPU ") + joined
+    count = _task_gpu_count(task)
+    if pending:
+        return f"{count} GPU{'s' if count != 1 else ''}"
+    return "GPU ?"
+
+
+def _task_slot_usage(task: dict, tasks_per_gpu: int) -> int:
+    indices = _task_gpu_indices(task)
+    count = max(_task_gpu_count(task), len(indices), 1)
+    return count * tasks_per_gpu if count > 1 else 1
+
+
+def _used_slots(tasks: list[dict], tasks_per_gpu: int) -> int:
+    return sum(_task_slot_usage(task, tasks_per_gpu) for task in tasks)
+
+
+def _slots_by_gpu(tasks: list[dict], tasks_per_gpu: int) -> dict[int, int]:
+    by_gpu: dict[int, int] = defaultdict(int)
+    for task in tasks:
+        indices = _task_gpu_indices(task)
+        if not indices:
+            continue
+        usage = tasks_per_gpu if max(_task_gpu_count(task), len(indices)) > 1 else 1
+        for idx in indices:
+            by_gpu[idx] += usage
+    return by_gpu
+
+
 def _running_sort_key(task: dict) -> tuple[tuple[int, int | str], str, str]:
     return (
         _gpu_sort_key(task.get("gpu_index")),
@@ -139,6 +195,7 @@ def _load_status_snapshot(
 
     gpus = cfg.get("gpu_indices", [])
     tpg = cfg.get("tasks_per_gpu", 1)
+    used_slots = _used_slots(rtasks, tpg)
     gpu_metrics = {}
     if include_gpu_metrics and gpus:
         gpu_metrics = _query_gpu_metrics(gpus)
@@ -152,8 +209,8 @@ def _load_status_snapshot(
         "config_error": config_error,
         "slots": {
             "total": len(gpus) * tpg,
-            "used": len(rtasks),
-            "free": len(gpus) * tpg - len(rtasks),
+            "used": used_slots,
+            "free": len(gpus) * tpg - used_slots,
         },
         "queue": qtasks,
         "running": rtasks,
@@ -303,11 +360,14 @@ def _log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
     if not task:
         return [f"Task metadata unavailable for {task_id}."]
 
-    gpu = task.get("gpu_index")
-    gpu_value = str(gpu) if gpu is not None else "(assigned at start)"
+    gpu_indices = _task_gpu_indices(task)
+    gpu_value = ",".join(str(idx) for idx in gpu_indices) if gpu_indices else "(assigned at start)"
+    first_gpu = str(gpu_indices[0]) if gpu_indices else "(assigned at start)"
     scheduler_env = {
         "CUDA_VISIBLE_DEVICES": gpu_value,
-        "GPU_SCHEDULER_GPU_INDEX": gpu_value,
+        "GPU_SCHEDULER_GPU_COUNT": str(_task_gpu_count(task)),
+        "GPU_SCHEDULER_GPU_INDEX": first_gpu,
+        "GPU_SCHEDULER_GPU_INDICES": gpu_value,
         "GPU_SCHEDULER_TASK_ID": task.get("id", task_id),
     }
     extra_env = task.get("env") or {}
@@ -400,22 +460,16 @@ def print_status(args) -> bool:
     rtasks = snapshot["running"]
     print()
     if rtasks:
-        by_gpu: dict = defaultdict(list)
-        for task in rtasks:
-            by_gpu[task.get("gpu_index", "?")].append(task)
-
         total_slots = snapshot["slots"]["total"]
         used_slots = snapshot["slots"]["used"]
         print(colour(f"  ▶ Running ({used_slots}/{total_slots} slots)", GREEN, BOLD))
-        for gpu_idx in sorted(by_gpu.keys(), key=_gpu_sort_key):
-            gpu_tasks = by_gpu[gpu_idx]
-            slot_str = f"{len(gpu_tasks)}/{tpg}"
-            print(f"    GPU {gpu_idx} [{slot_str}]")
-            for task in gpu_tasks:
-                age = _age(task.get("start_time", ""))
-                name = _task_name(task)
-                tid = task["id"]
-                print(f"      {colour(tid, CYAN)}  {name}  ({age})")
+        for task in rtasks:
+            age = _age(task.get("start_time", ""))
+            name = _task_name(task)
+            tid = task["id"]
+            gpu_label = _task_gpu_label(task)
+            slot_count = _task_slot_usage(task, tpg)
+            print(f"    {colour(tid, CYAN)}  {gpu_label}  slots={slot_count}  {name}  ({age})")
     else:
         print(colour("  ▶ No running tasks", GREY))
 
@@ -436,6 +490,9 @@ def print_status(args) -> bool:
             name = _task_name(task)
             prio = task.get("priority", 0)
             pstr = f" [p={prio}]" if prio != 0 else ""
+            gstr = ""
+            if _task_gpu_count(task) != 1:
+                gstr = f" [{_task_gpu_label(task, pending=True)}]"
             dep_label = _queue_dep_label(task, done_ids, failed_ids, known_ids)
             dstr = ""
             if dep_label:
@@ -445,7 +502,7 @@ def print_status(args) -> bool:
                     dstr = colour(f" [{dep_label}]", YELLOW)
                 else:
                     dstr = colour(f" [{dep_label}]", GREEN)
-            print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{dstr}  {name}  ({age})")
+            print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{gstr}{dstr}  {name}  ({age})")
     else:
         print(colour("  ⏳ Queue empty", GREY))
 
@@ -494,6 +551,7 @@ def print_json_status() -> bool:
     rtasks = _clean(list_tasks(RUNNING_DIR))
     gpus = cfg.get("gpu_indices", [])
     tpg = cfg.get("tasks_per_gpu", 1)
+    used_slots = _used_slots(rtasks, tpg)
     out = {
         "dispatcher": {
             "running": running,
@@ -502,8 +560,8 @@ def print_json_status() -> bool:
         "config": cfg,
         "slots": {
             "total": len(gpus) * tpg,
-            "used": len(rtasks),
-            "free": len(gpus) * tpg - len(rtasks),
+            "used": used_slots,
+            "free": len(gpus) * tpg - used_slots,
         },
         "queue": _clean(sorted_queue(list_tasks(QUEUE_DIR))),
         "running": rtasks,
@@ -535,7 +593,7 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
         add_task(
             "running",
             task,
-            f"RUN  {task.get('id', '?')}  GPU {task.get('gpu_index', '?')}  "
+            f"RUN  {task.get('id', '?')}  {_task_gpu_label(task)}  "
             f"pid={task.get('pid', '?')}  {_task_name(task)}  {_age(task.get('start_time', ''))}",
         )
 
@@ -549,10 +607,11 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
         dep = _queue_dep_label(task, done_ids, failed_ids, known_ids)
         dep_text = f"  [{dep}]" if dep else ""
         prio_text = f"p={prio}" if prio != 0 else "p=0"
+        gpu_text = _task_gpu_label(task, pending=True)
         add_task(
             "queue",
             task,
-            f"QUE  {task.get('id', '?')}  {prio_text}  "
+            f"QUE  {task.get('id', '?')}  {prio_text}  {gpu_text}  "
             f"{_task_name(task)}  {_age(task.get('enqueue_time', ''))}{dep_text}",
         )
 
@@ -722,12 +781,7 @@ def _draw_watch_header(screen, snapshot: dict, attrs: dict, width: int) -> int:
     )
     _add_text(screen, 1, 0, summary, width, attrs["muted"])
 
-    by_gpu: dict[int, int] = defaultdict(int)
-    for task in snapshot["running"]:
-        try:
-            by_gpu[int(task.get("gpu_index"))] += 1
-        except (TypeError, ValueError):
-            pass
+    by_gpu = _slots_by_gpu(snapshot["running"], tpg)
 
     y = 2
     metrics = snapshot.get("gpu_metrics") or {}

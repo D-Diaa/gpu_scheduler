@@ -177,6 +177,119 @@ class SchedulerIntegrationTests(unittest.TestCase):
         )
         self.stop_dispatcher(d)
 
+    def test_enqueue_gpu_count_defaults_and_validates(self):
+        self.write_config(gpu_indices=[0, 1])
+        script = self.write_script("gpu_count.sh", "true\n")
+
+        default_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+        two_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
+        invalid = self.run_cli("gpu-enqueue", script, "--gpus", "0", check=False)
+        oversized = self.run_cli("gpu-enqueue", script, "--gpus", "3", check=False)
+
+        self.assertEqual(self.task_json("queue", default_id)["gpu_count"], 1)
+        self.assertEqual(self.task_json("queue", two_id)["gpu_count"], 2)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("--gpus must be >= 1", invalid.stderr)
+        self.assertNotEqual(oversized.returncode, 0)
+        self.assertIn("exceeds the managed GPU pool", oversized.stderr)
+
+    def test_multi_gpu_task_gets_env_and_exclusive_gpus(self):
+        self.write_config(tasks_per_gpu=2, gpu_indices=[0, 1])
+        multi = self.write_script(
+            "multi_env.sh",
+            'printf "cuda=%s\\nindices=%s\\ncount=%s\\nindex=%s\\n" '
+            '"$CUDA_VISIBLE_DEVICES" "$GPU_SCHEDULER_GPU_INDICES" '
+            '"$GPU_SCHEDULER_GPU_COUNT" "$GPU_SCHEDULER_GPU_INDEX" > multi.env\n'
+            "sleep 0.7\n",
+        )
+        single = self.write_script("single_after_multi.sh", "printf start > single.started\n")
+
+        d = self.start_dispatcher()
+        multi_id = self.run_cli("gpu-enqueue", multi, "--gpus", "2").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{multi_id}.json").exists())
+        running = self.task_json("running", multi_id)
+        self.assertEqual(running["gpu_count"], 2)
+        self.assertEqual(running["gpu_indices"], [0, 1])
+        self.assertEqual(running["gpu_index"], 0)
+
+        single_id = self.run_cli("gpu-enqueue", single).stdout.strip()
+        time.sleep(0.2)
+        self.assertFalse((self.work / "single.started").exists())
+        self.assertTrue((self.sched / "queue" / f"{single_id}.json").exists())
+
+        self.wait_for(lambda: (self.work / "single.started").exists(), timeout=4)
+        env_lines = (self.work / "multi.env").read_text().splitlines()
+        self.assertEqual(env_lines, ["cuda=0,1", "indices=0,1", "count=2", "index=0"])
+        self.wait_for(lambda: (self.sched / "done" / f"{multi_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: (self.sched / "done" / f"{single_id}.json").exists(), timeout=4)
+        self.stop_dispatcher(d)
+
+    def test_same_priority_backfill_but_not_lower_priority(self):
+        self.write_config(tasks_per_gpu=1, gpu_indices=[0, 1])
+        blocker = self.write_script("blocker.sh", "printf start > blocker.started\nsleep 1.2\n")
+        large = self.write_script("large.sh", "printf start > large.started\nsleep 0.2\n")
+        same = self.write_script("same_priority.sh", "printf start > same.started\nsleep 0.2\n")
+        low = self.write_script("low_priority.sh", "printf start > low.started\n")
+
+        d = self.start_dispatcher()
+        blocker_id = self.run_cli("gpu-enqueue", blocker, "--priority", "-10").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{blocker_id}.json").exists())
+
+        large_id = self.run_cli("gpu-enqueue", large, "--gpus", "2").stdout.strip()
+        same_id = self.run_cli("gpu-enqueue", same).stdout.strip()
+        low_id = self.run_cli("gpu-enqueue", low, "--priority", "1").stdout.strip()
+
+        self.wait_for(lambda: (self.work / "same.started").exists(), timeout=3)
+        self.assertTrue((self.sched / "queue" / f"{large_id}.json").exists())
+        time.sleep(0.3)
+        self.assertFalse((self.work / "low.started").exists())
+        self.assertTrue((self.sched / "queue" / f"{low_id}.json").exists())
+
+        self.wait_for(lambda: (self.work / "large.started").exists(), timeout=4)
+        self.wait_for(lambda: (self.work / "low.started").exists(), timeout=4)
+        for task_id in (blocker_id, large_id, same_id, low_id):
+            self.wait_for(lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        self.stop_dispatcher(d)
+
+    def test_stopped_defer_and_kill_gpu_preserve_multi_gpu_count(self):
+        self.write_config(tasks_per_gpu=1, gpu_indices=[0, 1])
+        script = self.write_script("multi_control.sh", "sleep 5\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.stop_dispatcher(d)
+
+        self.run_cli("gpu-scheduler", "defer", task_id[:12])
+        queued = self.task_json("queue", task_id)
+        self.assertEqual(queued["gpu_count"], 2)
+        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+
+        d = self.start_dispatcher()
+        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.stop_dispatcher(d)
+
+        self.run_cli("gpu-scheduler", "kill-gpu", "1")
+        queued = self.task_json("queue", task_id)
+        self.assertEqual(queued["gpu_count"], 2)
+        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+
+    def test_live_kill_gpu_requeues_whole_multi_gpu_task(self):
+        self.write_config(tasks_per_gpu=1, gpu_indices=[0, 1])
+        script = self.write_script("multi_live_kill.sh", "sleep 5\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+
+        self.run_cli("gpu-scheduler", "kill-gpu", "1")
+
+        self.wait_for(lambda: (self.sched / "queue" / f"{task_id}.json").exists(), timeout=4)
+        queued = self.task_json("queue", task_id)
+        self.assertEqual(queued["gpu_count"], 2)
+        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.stop_dispatcher(d)
+
     def test_dependencies_resolve_prefixes_and_delete_cascades(self):
         self.write_config()
         parent = self.write_script("parent.sh", "true\n")
@@ -201,10 +314,12 @@ class SchedulerIntegrationTests(unittest.TestCase):
             "workdir": str(self.work),
             "env": {"MODE": "retry"},
             "priority": 5,
+            "gpu_count": 2,
             "enqueue_time": "2026-06-06T00:00:00+00:00",
             "start_time": "2026-06-06T00:01:00+00:00",
             "end_time": "2026-06-06T00:02:00+00:00",
             "gpu_index": 0,
+            "gpu_indices": [0, 1],
             "pid": 123,
             "returncode": 2,
             "failure_note": "failed for test",
@@ -221,8 +336,9 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertEqual(queued["workdir"], str(self.work))
         self.assertEqual(queued["env"], {"MODE": "retry"})
         self.assertEqual(queued["priority"], 5)
+        self.assertEqual(queued["gpu_count"], 2)
         self.assertNotEqual(queued["enqueue_time"], failed_task["enqueue_time"])
-        for key in ("start_time", "end_time", "gpu_index", "pid", "returncode", "failure_note"):
+        for key in ("start_time", "end_time", "gpu_index", "gpu_indices", "pid", "returncode", "failure_note"):
             self.assertNotIn(key, queued)
 
     def test_priority_change_is_processed_by_running_dispatcher(self):

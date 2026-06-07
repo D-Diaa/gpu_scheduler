@@ -176,6 +176,22 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in all_history["done"]], ["done_new", "done_old"])
         self.assertEqual([t["id"] for t in all_history["failed"]], ["failed_new", "failed_old"])
 
+    def test_watch_snapshot_counts_multi_gpu_exclusive_slots(self):
+        self.write_config()
+        self.write_task(
+            "running",
+            "run_multi",
+            start_time="2026-06-06T00:01:00+00:00",
+            gpu_count=2,
+            gpu_indices=[0, 1],
+            gpu_index=0,
+            pid=11,
+        )
+
+        snapshot = self.status._load_status_snapshot(done_limit=0, failed_limit=0)
+
+        self.assertEqual(snapshot["slots"], {"total": 4, "used": 4, "free": 0})
+
     def test_watch_section_jumps_follow_rendered_section_order(self):
         snapshot = {
             "running": [
@@ -258,6 +274,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertNotIn("#2", queue_rows[1]["text"])
         self.assertTrue(queue_rows[0]["text"].endswith("[waiting 1/1 dep]"))
         self.assertTrue(queue_rows[1]["text"].endswith("[deps ready]"))
+        self.assertIn("1 GPU", queue_rows[0]["text"])
         self.assertTrue(
             self.status._queue_dep_is_waiting(
                 waiting,
@@ -274,6 +291,42 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
                 snapshot["known_ids"],
             )
         )
+
+    def test_watch_rows_show_multi_gpu_labels(self):
+        rows = self.status._watch_task_rows(
+            {
+                "running": [
+                    {
+                        "id": "run_multi",
+                        "script": "/work/run.sh",
+                        "start_time": "",
+                        "gpu_count": 2,
+                        "gpu_indices": [0, 1],
+                        "gpu_index": 0,
+                        "pid": 10,
+                    }
+                ],
+                "queue": [
+                    {
+                        "id": "queue_multi",
+                        "script": "/work/q.sh",
+                        "enqueue_time": "",
+                        "priority": 0,
+                        "gpu_count": 2,
+                    }
+                ],
+                "done": [],
+                "failed": [],
+                "done_ids": set(),
+                "failed_ids": set(),
+                "known_ids": {"run_multi", "queue_multi"},
+            }
+        )
+
+        running_row = next(row for row in rows if row.get("id") == "run_multi")
+        queue_row = next(row for row in rows if row.get("id") == "queue_multi")
+        self.assertIn("GPUs 0,1", running_row["text"])
+        self.assertIn("2 GPUs", queue_row["text"])
 
     def test_log_detail_lines_show_scheduler_and_task_env(self):
         snapshot = {
@@ -302,13 +355,17 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIn("state=running", running_lines[0])
         self.assertIn("Workdir: /work", running_lines[1])
         self.assertIn("CUDA_VISIBLE_DEVICES=3", running_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_COUNT=1", running_lines[2])
         self.assertIn("GPU_SCHEDULER_GPU_INDEX=3", running_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_INDICES=3", running_lines[2])
         self.assertIn("GPU_SCHEDULER_TASK_ID=run_env", running_lines[2])
         self.assertEqual("Task env: BATCH=64  MODEL=best.pt", running_lines[3])
 
         queued_lines = self.status._log_detail_lines(snapshot, "queue_env")
         self.assertIn("state=queue", queued_lines[0])
         self.assertIn("CUDA_VISIBLE_DEVICES=(assigned at start)", queued_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_COUNT=1", queued_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_INDICES=(assigned at start)", queued_lines[2])
         self.assertEqual("Task env: MODE=eval", queued_lines[3])
 
     def test_watch_help_advertises_task_actions(self):

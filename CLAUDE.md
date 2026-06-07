@@ -12,10 +12,10 @@ an AI agent.  Read this before issuing any commands.
 1. **Owns** a fixed set of GPU indices (set at `init` time).
 2. **Keeps idle GPUs warm** by running a continuous large matmul
    (`warmup.py`) on each idle/between-job GPU.
-3. **Dispatches queued bash scripts** FIFO (within priority) to GPU *slots*.
-   Each GPU has `tasks_per_gpu` slots (default 1); tasks are spread evenly
-   across GPUs.  Each script runs with `CUDA_VISIBLE_DEVICES` set to the
-   assigned GPU index.
+3. **Dispatches queued bash scripts** by priority/FIFO to GPU *slots*.
+   Each GPU has `tasks_per_gpu` slots (default 1); single-GPU tasks are spread
+   evenly across GPUs. Multi-GPU tasks request `gpu_count > 1`, wait for that
+   many fully idle GPUs, and reserve all slots on those GPUs.
 4. **Logs** each task's stdout/stderr to `~/.gpu-scheduler/logs/<task_id>.log`.
 
 ---
@@ -73,7 +73,8 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
   "env":          { "KEY": "val" },
   "priority":     0,
   "enqueue_time": "2024-05-27T12:34:56.789+00:00",
-  "depends_on":   ["20240527_123000_parent"]
+  "depends_on":   ["20240527_123000_parent"],
+  "gpu_count":    2
 }
 ```
 
@@ -82,6 +83,8 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
 {
   "start_time":   "2024-05-27T12:35:00.000+00:00",
   "gpu_index":    0,
+  "gpu_indices":  [0, 1],
+  "gpu_count":    2,
   "pid":          12345
 }
 ```
@@ -163,6 +166,9 @@ gpu-enqueue urgent.sh --priority -1
 # Low-priority task
 gpu-enqueue batch_sweep.sh --priority 10
 
+# Request two GPUs for one task
+gpu-enqueue train_ddp.sh --gpus 2
+
 # Run only after another task succeeds
 gpu-enqueue eval.sh --after 20240527_123456_abc123
 ```
@@ -170,6 +176,11 @@ gpu-enqueue eval.sh --after 20240527_123456_abc123
 `--after` accepts full IDs or unique prefixes. Dependencies are stored as full
 IDs; missing or ambiguous dependency IDs are rejected at enqueue time. If a
 dependency fails or is deleted, queued dependents are cascade-failed.
+
+`--gpus N` stores `gpu_count=N` on the queued task. `N=1` is the default. A
+multi-GPU task runs only when `N` managed GPUs are fully idle and then occupies
+all slots on those GPUs. If the earliest ready task at a priority cannot fit,
+later tasks at the same priority may backfill; lower-priority tasks cannot.
 
 ### Deleting queued tasks
 
@@ -276,12 +287,14 @@ variables and task-specific env vars. `q` or Esc exits.
 
 | Variable | Value |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned GPU index (e.g. `"2"`) |
+| `CUDA_VISIBLE_DEVICES` | Assigned GPU index/indices (e.g. `"2"` or `"0,1"`) |
 | `GPU_SCHEDULER_TASK_ID` | Full task ID string |
-| `GPU_SCHEDULER_GPU_INDEX` | Same as CUDA_VISIBLE_DEVICES (integer string) |
+| `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index (legacy alias) |
+| `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices |
+| `GPU_SCHEDULER_GPU_COUNT` | Number of assigned GPUs |
 
-Inside a task script, `torch.cuda.current_device()` will return `0` (because
-`CUDA_VISIBLE_DEVICES` remaps the assigned GPU to position 0).
+Inside a task script, CUDA frameworks see assigned GPUs as local devices
+`0..N-1` because `CUDA_VISIBLE_DEVICES` remaps the physical GPU IDs.
 
 ---
 
@@ -314,6 +327,7 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
   dispatcher tick.
 - When the first task is assigned to a warming GPU, the dispatcher sends
   `SIGTERM` to the warmup process group and waits up to 8 s for it to exit.
+  Multi-GPU tasks do this for every selected GPU before launch.
 - Before the first task on an idle GPU, the dispatcher can wait until
   `nvidia-smi` reports at least `gpu_ready_free_frac` free VRAM. This check is
   skipped for additional slots on a GPU that already has running tasks.

@@ -69,6 +69,37 @@ from common import (
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET, die,
 )
 
+
+def _task_gpu_indices(task: dict) -> list[int]:
+    raw_indices = task.get("gpu_indices")
+    if isinstance(raw_indices, list) and raw_indices:
+        try:
+            return [int(idx) for idx in raw_indices]
+        except (TypeError, ValueError):
+            return []
+    gpu_idx = task.get("gpu_index")
+    if gpu_idx is None:
+        return []
+    try:
+        return [int(gpu_idx)]
+    except (TypeError, ValueError):
+        return []
+
+
+def _task_gpu_label(task: dict, *, pending: bool = False) -> str:
+    indices = _task_gpu_indices(task)
+    if indices:
+        joined = ",".join(str(idx) for idx in indices)
+        return ("GPUs " if len(indices) > 1 else "GPU ") + joined
+    try:
+        count = max(1, int(task.get("gpu_count", 1)))
+    except (TypeError, ValueError):
+        count = 1
+    if pending:
+        return f"{count} GPU{'s' if count != 1 else ''}"
+    return "GPU ?"
+
+
 # ── init ──────────────────────────────────────────────────────────────────────
 
 def cmd_init(args) -> None:
@@ -278,7 +309,8 @@ def cmd_status(args) -> None:
         print()
         print(colour("  Pending tasks:", BOLD))
         for t in queue:
-            print(f"    {colour(t['id'], CYAN)}  {t.get('script', '?')}")
+            gpu_req = _task_gpu_label(t, pending=True)
+            print(f"    {colour(t['id'], CYAN)}  {gpu_req}  {t.get('script', '?')}")
 
     # Show running tasks
     running = list_tasks(RUNNING_DIR)
@@ -286,8 +318,7 @@ def cmd_status(args) -> None:
         print()
         print(colour("  Running tasks:", BOLD))
         for t in running:
-            gpu = t.get("gpu_index", "?")
-            print(f"    {colour(t['id'], GREEN)}  GPU={gpu}  {t.get('script', '?')}")
+            print(f"    {colour(t['id'], GREEN)}  {_task_gpu_label(t)}  {t.get('script', '?')}")
 
     if n_failed:
         print()
@@ -455,8 +486,8 @@ def cmd_kill_gpu(args) -> None:
 
     # Dispatcher is not running; handle kill + re-enqueue manually (no race).
     running_tasks = list_tasks(RUNNING_DIR)
-    matching = [t for t in running_tasks if t.get("gpu_index") == args.gpu]
-    requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on")
+    matching = [t for t in running_tasks if args.gpu in _task_gpu_indices(t)]
+    requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on", "gpu_count")
     for task in matching:
         pid = task.get("pid")
         if pid:
@@ -466,7 +497,7 @@ def cmd_kill_gpu(args) -> None:
         write_task(QUEUE_DIR, requeue)
         task["_path"].unlink(missing_ok=True)
         print(colour("✓", GREEN),
-              f"Re-enqueued task {colour(task['id'], CYAN)} from GPU {args.gpu}.")
+              f"Re-enqueued task {colour(task['id'], CYAN)} from {_task_gpu_label(task)}.")
     if not matching:
         print(colour("·", GREY), f"No running task found on GPU {args.gpu}.")
 
@@ -533,11 +564,11 @@ def cmd_nuke(args) -> None:
     for task in running_tasks:
         pid     = task.get("pid")
         task_id = task["id"]
-        gpu     = task.get("gpu_index", "?")
+        gpu_label = _task_gpu_label(task)
         if pid:
             _kill_proc_group(pid)
         print(colour("✓", GREEN),
-              f"Terminated task {colour(task_id, CYAN)} (PID {pid}) on GPU {gpu}.")
+              f"Terminated task {colour(task_id, CYAN)} (PID {pid}) on {gpu_label}.")
         result = {k: v for k, v in task.items() if not k.startswith("_")}
         result["end_time"]     = datetime.now(tz=timezone.utc).isoformat()
         result["returncode"]   = -9

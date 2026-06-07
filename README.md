@@ -2,7 +2,7 @@
 
 `gpu-scheduler` is a user-space GPU job scheduler for a single Unix user on a
 multi-GPU machine. It keeps configured GPUs warm when idle, runs queued Bash
-scripts with `CUDA_VISIBLE_DEVICES` pinned to an assigned GPU, and records task
+scripts with `CUDA_VISIBLE_DEVICES` pinned to assigned GPU(s), and records task
 state in simple JSON files under `~/.gpu-scheduler`.
 
 The scheduler is intentionally small: no database, no root service, no cluster
@@ -14,6 +14,7 @@ dependencies, and safe recovery across dispatcher restarts.
 
 - FIFO queueing within integer priority buckets.
 - Configurable GPU pool and `tasks_per_gpu` slot count.
+- Per-task GPU counts with exclusive whole-GPU allocation for multi-GPU tasks.
 - Per-task working directory, environment variables, and stdout/stderr logs.
 - Dependency support with `gpu-enqueue --after`.
 - Idle GPU warmup using a PyTorch matmul loop.
@@ -176,11 +177,16 @@ gpu-enqueue ./train.sh --workdir /data/experiment-a
 gpu-enqueue ./eval.sh --env MODEL=/ckpt/best.pt --env BATCH=64
 gpu-enqueue ./urgent.sh --priority -1
 gpu-enqueue ./sweep.sh --priority 10
+gpu-enqueue ./train_ddp.sh --gpus 2
 gpu-enqueue ./eval.sh --after <task_id>
 ```
 
 Lower priority numbers run first. Within the same priority, tasks run FIFO by
-`enqueue_time`.
+`enqueue_time`. `--gpus N` requests multiple GPUs for one task. A multi-GPU task
+waits for `N` fully idle managed GPUs, reserves every slot on those GPUs, and
+runs with a comma-separated `CUDA_VISIBLE_DEVICES` value. If an earlier task at
+the same priority cannot fit yet, later same-priority tasks may backfill; lower
+priority tasks do not jump it.
 
 `--after` accepts full IDs or unique prefixes. Dependencies are stored as full
 task IDs. If any dependency fails or is deleted, queued dependents are
@@ -239,12 +245,14 @@ The dispatcher sets:
 
 | Variable | Meaning |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned physical GPU index |
+| `CUDA_VISIBLE_DEVICES` | Assigned physical GPU index or comma-separated indices |
 | `GPU_SCHEDULER_TASK_ID` | Full scheduler task ID |
-| `GPU_SCHEDULER_GPU_INDEX` | Assigned physical GPU index |
+| `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index, kept for compatibility |
+| `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices |
+| `GPU_SCHEDULER_GPU_COUNT` | Number of assigned GPUs |
 
-Inside CUDA frameworks, the assigned GPU is usually visible as device `0`
-because `CUDA_VISIBLE_DEVICES` remaps the selected physical GPU.
+Inside CUDA frameworks, assigned GPUs are usually visible as local devices
+`0..N-1` because `CUDA_VISIBLE_DEVICES` remaps the selected physical GPUs.
 
 ## Configuration
 
@@ -316,10 +324,11 @@ By default, warmup allocates approximately 80% of currently free VRAM and runs a
 repeated float16 matrix multiply. This helps keep clocks and temperature up
 between jobs.
 
-Warmup is stopped before the first task starts on an idle GPU. The dispatcher can
-then wait for `nvidia-smi` to report sufficient free memory using
-`gpu_ready_free_frac` and `gpu_ready_timeout`. That readiness check is skipped
-for additional slots on a GPU that already has running tasks.
+Warmup is stopped before the first task starts on an idle GPU. For a multi-GPU
+task, this happens on every selected GPU. The dispatcher can then wait for
+`nvidia-smi` to report sufficient free memory using `gpu_ready_free_frac` and
+`gpu_ready_timeout`. That readiness check is skipped for additional slots on a
+GPU that already has running tasks.
 
 ## Failure and Recovery Model
 

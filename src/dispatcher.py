@@ -79,18 +79,37 @@ def _setup_logging() -> logging.Logger:
 
 # ── Slot / GPU state ──────────────────────────────────────────────────────────
 
+class Allocation:
+    """One task process and the GPU slots it reserves."""
+
+    def __init__(
+        self,
+        task: dict,
+        gpu_indices: list[int],
+        proc: subprocess.Popen | None = None,
+        pid: int | None = None,
+        log_fh=None,
+    ):
+        self.task = task
+        self.gpu_indices = gpu_indices
+        self.proc = proc
+        self.pid = pid
+        self.log_fh = log_fh
+
+
 class Slot:
     """One execution slot within a GPU."""
 
     def __init__(self):
-        self.proc: subprocess.Popen | None = None
-        self.pid: int | None = None
-        self.task: dict | None = None
-        self.log_fh = None
+        self.allocation: Allocation | None = None
 
     @property
     def is_free(self) -> bool:
-        return self.task is None
+        return self.allocation is None
+
+    @property
+    def task(self) -> dict | None:
+        return self.allocation.task if self.allocation is not None else None
 
 
 class GPU:
@@ -126,6 +145,9 @@ class GPU:
                 return s
         return None
 
+    def free_slots(self) -> list["Slot"]:
+        return [s for s in self.slots if s.is_free]
+
 
 # ── Dispatcher ────────────────────────────────────────────────────────────────
 
@@ -140,6 +162,7 @@ class Dispatcher:
         self._reload_requested = False
         self._control_requested = False
         self._lib_dir          = Path(__file__).parent
+        self.allocations: dict[str, Allocation] = {}
 
         self._init_gpus()
         self._recover_running_tasks()
@@ -307,13 +330,64 @@ class Dispatcher:
         task_path.unlink(missing_ok=True)
         self._cleanup_exit_code(task_id)
 
-    def _attach_recovered_task(self, task: dict) -> bool:
+    def _task_recorded_gpu_indices(self, task: dict) -> list[int]:
+        raw_indices = task.get("gpu_indices")
+        if isinstance(raw_indices, list) and raw_indices:
+            try:
+                return [int(idx) for idx in raw_indices]
+            except (TypeError, ValueError):
+                return []
         gpu_idx = task.get("gpu_index")
+        if gpu_idx is None:
+            return []
+        try:
+            return [int(gpu_idx)]
+        except (TypeError, ValueError):
+            return []
+
+    def _task_gpu_count(self, task: dict) -> int:
+        raw_count = task.get("gpu_count")
+        if raw_count is None:
+            recorded = self._task_recorded_gpu_indices(task)
+            return max(1, len(recorded))
+        return int(raw_count)
+
+    def _reserve_recovered_allocation(self, allocation: Allocation) -> None:
+        exclusive = allocation.task.get("gpu_count", len(allocation.gpu_indices)) > 1
+        for idx in allocation.gpu_indices:
+            gpu = self.gpus[idx]
+            if exclusive:
+                if not gpu.is_idle:
+                    self.log.warning(
+                        "GPU %d: recovered overlapping multi-GPU task %s; "
+                        "using overflow slots until it drains.",
+                        idx, allocation.task.get("id", "?"),
+                    )
+                while len(gpu.free_slots()) < gpu.tasks_per_gpu:
+                    gpu.slots.append(Slot())
+                slots = gpu.free_slots()[:gpu.tasks_per_gpu]
+            else:
+                while gpu.free_slot() is None:
+                    gpu.slots.append(Slot())
+                slots = [gpu.free_slot()]
+            for slot in slots:
+                slot.allocation = allocation
+
+    def _release_allocation(self, allocation: Allocation) -> None:
+        for gpu in self.gpus.values():
+            for slot in gpu.slots:
+                if slot.allocation is allocation:
+                    slot.allocation = None
+        self.allocations.pop(allocation.task.get("id", ""), None)
+
+    def _attach_recovered_task(self, task: dict) -> bool:
+        gpu_indices = self._task_recorded_gpu_indices(task)
         pid = task.get("pid")
-        if gpu_idx not in self.gpus:
+        missing = [idx for idx in gpu_indices if idx not in self.gpus]
+        if not gpu_indices or missing:
             self.log.warning(
-                "Recovered live task %s on unmanaged GPU %s; killing and requeueing.",
-                task.get("id", "?"), gpu_idx,
+                "Recovered live task %s on unmanaged GPU(s) %s; killing and requeueing.",
+                task.get("id", "?"), missing or gpu_indices,
             )
             try:
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -327,23 +401,26 @@ class Dispatcher:
                     os.killpg(os.getpgid(pid), signal.SIGKILL)
                 except (ProcessLookupError, OSError):
                     pass
-            self._requeue_task(task, task.get("_path"), note=f"GPU {gpu_idx} is no longer managed")
+            self._requeue_task(task, task.get("_path"), note="assigned GPU is no longer managed")
             self._cleanup_exit_code(task["id"])
             return False
 
-        gpu = self.gpus[gpu_idx]
-        while gpu.free_slot() is None:
-            gpu.slots.append(Slot())
-        slot = gpu.free_slot()
-        slot.task = task
-        slot.proc = None
-        slot.pid = pid
-        slot.log_fh = None
-        if len(gpu.slots) > gpu.tasks_per_gpu:
-            self.log.warning(
-                "GPU %d: recovered %d tasks with tasks_per_gpu=%d; draining overflow.",
-                gpu.index, gpu.running_count, gpu.tasks_per_gpu,
-            )
+        task["gpu_indices"] = gpu_indices
+        task["gpu_index"] = gpu_indices[0]
+        try:
+            task["gpu_count"] = self._task_gpu_count(task)
+        except (TypeError, ValueError):
+            task["gpu_count"] = max(1, len(gpu_indices))
+        allocation = Allocation(task, gpu_indices, proc=None, pid=pid, log_fh=None)
+        self.allocations[task["id"]] = allocation
+        self._reserve_recovered_allocation(allocation)
+        for idx in gpu_indices:
+            gpu = self.gpus[idx]
+            if len(gpu.slots) > gpu.tasks_per_gpu:
+                self.log.warning(
+                    "GPU %d: recovered %d occupied slots with tasks_per_gpu=%d; draining overflow.",
+                    gpu.index, gpu.running_count, gpu.tasks_per_gpu,
+                )
         return True
 
     def _recover_running_tasks(self) -> None:
@@ -360,8 +437,8 @@ class Dispatcher:
             if self._process_alive(pid):
                 if self._attach_recovered_task(task):
                     self.log.info(
-                        "Recovered running task %s (PID %s) on GPU %s.",
-                        task_id, pid, task.get("gpu_index"),
+                        "Recovered running task %s (PID %s) on GPU(s) %s.",
+                        task_id, pid, task.get("gpu_indices", [task.get("gpu_index")]),
                     )
                 continue
 
@@ -383,26 +460,28 @@ class Dispatcher:
 
     def _kill_and_requeue_gpu(self, gpu: GPU) -> None:
         """Kill all running tasks on a GPU and re-enqueue them."""
+        allocations: list[Allocation] = []
         for slot in gpu.slots:
-            if not slot.is_free:
-                self._kill_slot(gpu, slot, requeue=True)
+            if slot.allocation is not None and slot.allocation not in allocations:
+                allocations.append(slot.allocation)
+        for allocation in allocations:
+            self._kill_allocation(allocation, requeue=True)
 
-    def _kill_slot(
+    def _kill_allocation(
         self,
-        gpu: GPU,
-        slot: Slot,
+        allocation: Allocation,
         requeue: bool = True,
         *,
         fresh_enqueue_time: bool = False,
     ) -> None:
-        """Kill a slot's task, optionally re-enqueueing it."""
-        task = slot.task
+        """Kill an allocation's task, optionally re-enqueueing it."""
+        task = allocation.task
         if task is None:
             return
 
         task_id = task["id"]
-        proc    = slot.proc
-        pid     = slot.pid or (proc.pid if proc is not None else task.get("pid"))
+        proc    = allocation.proc
+        pid     = allocation.pid or (proc.pid if proc is not None else task.get("pid"))
 
         if proc is not None and proc.poll() is None:
             try:
@@ -431,57 +510,49 @@ class Dispatcher:
                 except (ProcessLookupError, OSError):
                     pass
 
-        if slot.log_fh:
+        if allocation.log_fh:
             try:
-                slot.log_fh.close()
+                allocation.log_fh.close()
             except Exception:
                 pass
 
         if requeue:
             self._requeue_task(task, None, fresh_enqueue_time=fresh_enqueue_time)
-            self.log.info("GPU %d: task %s killed and re-enqueued.", gpu.index, task_id)
+            self.log.info("GPU(s) %s: task %s killed and re-enqueued.", allocation.gpu_indices, task_id)
 
         t_path = task.get("_path")
         if t_path:
             t_path.unlink(missing_ok=True)
         self._cleanup_exit_code(task_id)
-
-        slot.proc   = None
-        slot.pid    = None
-        slot.task   = None
-        slot.log_fh = None
+        self._release_allocation(allocation)
 
     # ── Dispatcher request handling ──────────────────────────────────────────
 
-    def _resolve_running_slot(self, task_ref: str) -> tuple[GPU, Slot]:
+    def _resolve_running_allocation(self, task_ref: str) -> Allocation:
         task_ref = str(task_ref).strip()
         if not task_ref:
             raise ValueError("empty task ID")
 
-        matches: list[tuple[str, GPU, Slot]] = []
-        for gpu in self.gpus.values():
-            for slot in gpu.slots:
-                if slot.task is None:
-                    continue
-                task_id = slot.task.get("id", "")
-                if task_id.startswith(task_ref):
-                    matches.append((task_id, gpu, slot))
+        matches: list[tuple[str, Allocation]] = []
+        for allocation in self.allocations.values():
+            task_id = allocation.task.get("id", "")
+            if task_id.startswith(task_ref):
+                matches.append((task_id, allocation))
 
         if not matches:
             raise LookupError(f"task not found in running: {task_ref}")
 
-        unique_ids = sorted({task_id for task_id, _, _ in matches})
+        unique_ids = sorted({task_id for task_id, _ in matches})
         if len(unique_ids) > 1:
             raise ValueError(f"ambiguous task prefix {task_ref!r}: {', '.join(unique_ids)}")
 
-        _, gpu, slot = matches[0]
-        return gpu, slot
+        return matches[0][1]
 
     def _preempt_running_task(self, task_ref: str) -> tuple[str, int]:
-        gpu, slot = self._resolve_running_slot(task_ref)
-        task_id = slot.task["id"]
-        gpu_index = gpu.index
-        self._kill_slot(gpu, slot, requeue=True, fresh_enqueue_time=True)
+        allocation = self._resolve_running_allocation(task_ref)
+        task_id = allocation.task["id"]
+        gpu_index = allocation.gpu_indices[0]
+        self._kill_allocation(allocation, requeue=True, fresh_enqueue_time=True)
         return task_id, gpu_index
 
     def _process_dispatcher_request(self, request: dict) -> None:
@@ -616,17 +687,30 @@ class Dispatcher:
 
     # ── Task management ───────────────────────────────────────────────────────
 
-    def _next_ready_task(self, done_ids: set) -> dict | None:
-        """First queued task (priority/FIFO order) whose dependencies are ALL satisfied.
-
-        A dependency is satisfied only when it is in done/ (completed with rc==0).
-        Tasks with a still-pending dependency are skipped (left in the queue).
-        """
+    def _highest_ready_priority_tasks(self, done_ids: set) -> list[dict]:
+        """Ready queued tasks in FIFO order for the best currently-ready priority."""
+        ready: list[dict] = []
+        target_priority = None
         for task in sorted_queue(list_tasks(QUEUE_DIR)):
             deps = task.get("depends_on") or []
-            if all(d in done_ids for d in deps):
-                return task
-        return None
+            if not all(d in done_ids for d in deps):
+                continue
+            priority = task.get("priority", 0)
+            if target_priority is None:
+                target_priority = priority
+            elif priority != target_priority:
+                break
+            ready.append(task)
+        return ready
+
+    def _gpu_count_failure(self, task: dict) -> tuple[int | None, str | None]:
+        try:
+            gpu_count = self._task_gpu_count(task)
+        except (TypeError, ValueError):
+            return None, f"invalid gpu_count: {task.get('gpu_count')!r}"
+        if gpu_count < 1:
+            return None, f"invalid gpu_count: {gpu_count}; must be >= 1"
+        return gpu_count, None
 
     def _reap_dead_deps(self, failed_ids: set, known_ids: set) -> None:
         """Cascade-fail any queued task that depends on a task which has failed.
@@ -646,13 +730,47 @@ class Dispatcher:
                 self._fail_task(task, task["_path"], returncode=-2, note=note)
                 self.log.warning("Task %s cascade-failed (%s).", task["id"], note)
 
-    def _available_gpu(self, exclude=frozenset()) -> GPU | None:
-        """Return the GPU with the most free slots (spread tasks evenly), skipping `exclude`."""
-        candidates = [gpu for gpu in self.gpus.values()
-                      if gpu.has_free_slot and gpu.index not in exclude]
-        if not candidates:
+    def _find_gpus_for_task(self, gpu_count: int, exclude=frozenset()) -> list[GPU] | None:
+        """Return a deterministic GPU allocation for a task if one currently fits."""
+        if gpu_count == 1:
+            candidates = [
+                gpu for gpu in self.gpus.values()
+                if gpu.has_free_slot and gpu.index not in exclude
+            ]
+            if not candidates:
+                return None
+            return [max(candidates, key=lambda g: (g.free_slot_count, -g.index))]
+
+        candidates = [
+            gpu for gpu in sorted(self.gpus.values(), key=lambda g: g.index)
+            if gpu.is_idle and gpu.index not in exclude
+        ]
+        if len(candidates) < gpu_count:
             return None
-        return max(candidates, key=lambda g: g.free_slot_count)
+        return candidates[:gpu_count]
+
+    def _select_ready_task_and_gpus(self, done_ids: set, exclude=frozenset()) -> tuple[dict, list[GPU]] | None:
+        """Pick a ready task that fits, allowing backfill only within one priority."""
+        while True:
+            ready_tasks = self._highest_ready_priority_tasks(done_ids)
+            if not ready_tasks:
+                return None
+
+            failed_invalid = False
+            for task in ready_tasks:
+                gpu_count, failure = self._gpu_count_failure(task)
+                if failure:
+                    self._fail_task(task, task["_path"], returncode=-1, note=failure)
+                    self.log.warning("Task %s failed before dispatch: %s.", task["id"], failure)
+                    failed_invalid = True
+                    continue
+
+                gpus = self._find_gpus_for_task(gpu_count, exclude=exclude)
+                if gpus is not None:
+                    return task, gpus
+
+            if not failed_invalid:
+                return None
 
     def _gpu_free_fraction(self, index: int, timeout: float = 10.0) -> float | None:
         """free/total VRAM fraction for physical GPU `index` via nvidia-smi, or None."""
@@ -705,12 +823,34 @@ class Dispatcher:
             self._sleep_interruptible(min(2.0, max(0.1, deadline - time.time())))
         return False
 
-    def _start_task(self, gpu: GPU, task: dict) -> None:
+    def _prepare_gpus(self, gpus: list[GPU]) -> tuple[bool, int | None]:
+        for gpu in gpus:
+            if not self._prepare_gpu(gpu):
+                return False, gpu.index
+        return True, None
+
+    def _reserve_new_allocation(self, allocation: Allocation) -> None:
+        exclusive = len(allocation.gpu_indices) > 1
+        for idx in allocation.gpu_indices:
+            gpu = self.gpus[idx]
+            if exclusive:
+                slots = gpu.free_slots()
+                assert len(slots) == len(gpu.slots)
+            else:
+                slot = gpu.free_slot()
+                assert slot is not None
+                slots = [slot]
+            for slot in slots:
+                slot.allocation = allocation
+
+    def _start_task(self, gpus: list[GPU], task: dict) -> None:
         task_id   = task["id"]
         script    = task["script"]
         workdir   = task.get("workdir", str(Path.home()))
         extra_env = task.get("env", {})
         task_path = task["_path"]
+        gpu_indices = [gpu.index for gpu in gpus]
+        gpu_count = len(gpu_indices)
 
         log_file = LOGS_DIR / f"{task_id}.log"
         exit_code_file = self._exit_code_file(task_id)
@@ -723,16 +863,15 @@ class Dispatcher:
                             note=f"script not found: {script}")
             return
 
-        # Stop warmup when the first task is assigned to this GPU.
-        if gpu.is_warming:
-            self._stop_warmup(gpu)
-
-        slot = gpu.free_slot()
-        assert slot is not None
+        for gpu in gpus:
+            if gpu.is_warming:
+                self._stop_warmup(gpu)
 
         running_info = {k: v for k, v in task.items() if not k.startswith("_")}
         running_info["start_time"] = datetime.now(tz=timezone.utc).isoformat()
-        running_info["gpu_index"]  = gpu.index
+        running_info["gpu_count"] = gpu_count
+        running_info["gpu_indices"] = gpu_indices
+        running_info["gpu_index"] = gpu_indices[0]
         running_path = RUNNING_DIR / f"{task_id}.json"
         if running_path.exists():
             self.log.error("Task %s: running file already exists; leaving queued.", task_id)
@@ -751,9 +890,12 @@ class Dispatcher:
 
         env = os.environ.copy()
         env.update(extra_env)
-        env["CUDA_VISIBLE_DEVICES"]    = str(gpu.index)
-        env["GPU_SCHEDULER_TASK_ID"]   = task_id
-        env["GPU_SCHEDULER_GPU_INDEX"] = str(gpu.index)
+        visible_devices = ",".join(str(idx) for idx in gpu_indices)
+        env["CUDA_VISIBLE_DEVICES"] = visible_devices
+        env["GPU_SCHEDULER_TASK_ID"] = task_id
+        env["GPU_SCHEDULER_GPU_COUNT"] = str(gpu_count)
+        env["GPU_SCHEDULER_GPU_INDICES"] = visible_devices
+        env["GPU_SCHEDULER_GPU_INDEX"] = str(gpu_indices[0])
         env["GPU_SCHEDULER_SCRIPT"] = script
         env["GPU_SCHEDULER_EXIT_CODE_FILE"] = str(exit_code_file)
 
@@ -776,7 +918,7 @@ class Dispatcher:
                 start_new_session=True,
             )
         except Exception as exc:
-            self.log.error("GPU %d: failed to start task %s: %s", gpu.index, task_id, exc)
+            self.log.error("GPU(s) %s: failed to start task %s: %s", gpu_indices, task_id, exc)
             try:
                 if log_fh:
                     log_fh.close()
@@ -789,15 +931,14 @@ class Dispatcher:
         running_info["pid"]        = proc.pid
         running_path = write_task(RUNNING_DIR, running_info)
 
-        slot.proc           = proc
-        slot.pid            = proc.pid
-        slot.task           = running_info
-        slot.task["_path"]  = running_path
-        slot.log_fh         = log_fh
+        allocation = Allocation(running_info, gpu_indices, proc=proc, pid=proc.pid, log_fh=log_fh)
+        allocation.task["_path"] = running_path
+        self.allocations[task_id] = allocation
+        self._reserve_new_allocation(allocation)
 
         self.log.info(
-            "GPU %d: started task %s (PID %d, %d/%d slots used).",
-            gpu.index, task_id, proc.pid, gpu.running_count, gpu.tasks_per_gpu,
+            "GPU(s) %s: started task %s (PID %d, %d GPU%s requested).",
+            gpu_indices, task_id, proc.pid, gpu_count, "" if gpu_count == 1 else "s",
         )
 
     def _fail_task(self, task: dict, task_path: Path, returncode: int, note: str = "") -> None:
@@ -805,49 +946,42 @@ class Dispatcher:
 
     def _check_running_tasks(self) -> None:
         """Collect finished tasks and free their slots."""
-        for gpu in self.gpus.values():
-            for slot in gpu.slots:
-                if slot.is_free:
+        for allocation in list(self.allocations.values()):
+            proc = allocation.proc
+            task = allocation.task
+            pid = allocation.pid or (proc.pid if proc is not None else task.get("pid"))
+            if proc is not None:
+                if proc.poll() is None:
                     continue
-                proc = slot.proc
-                task    = slot.task
-                pid     = slot.pid or task.get("pid")
-                if proc is not None:
-                    if proc.poll() is None:
-                        continue
-                    rc = proc.returncode
-                    self._write_exit_code(task["id"], rc)
+                rc = proc.returncode
+                self._write_exit_code(task["id"], rc)
+            else:
+                if self._process_alive(pid):
+                    continue
+                recorded_rc = self._read_exit_code(task["id"])
+                if recorded_rc is None:
+                    rc = -3
+                    task["failure_note"] = (
+                        "process exited after dispatcher restart and no exit code was recorded"
+                    )
                 else:
-                    if self._process_alive(pid):
-                        continue
-                    recorded_rc = self._read_exit_code(task["id"])
-                    if recorded_rc is None:
-                        rc = -3
-                        task["failure_note"] = (
-                            "process exited after dispatcher restart and no exit code was recorded"
-                        )
-                    else:
-                        rc = recorded_rc
-                task_id = task["id"]
-                t_path  = task["_path"]
-                log_fh  = slot.log_fh
+                    rc = recorded_rc
+            task_id = task["id"]
+            t_path = task["_path"]
 
-                if log_fh:
-                    try:
-                        log_fh.close()
-                    except Exception:
-                        pass
+            if allocation.log_fh:
+                try:
+                    allocation.log_fh.close()
+                except Exception:
+                    pass
 
-                note = task.get("failure_note", "") if rc != 0 else ""
-                self._finalize_task(task, t_path, returncode=rc, note=note)
+            note = task.get("failure_note", "") if rc != 0 else ""
+            self._finalize_task(task, t_path, returncode=rc, note=note)
 
-                status = "done" if rc == 0 else f"FAILED (rc={rc})"
-                self.log.info("GPU %d: task %s %s.", gpu.index, task_id, status)
+            status = "done" if rc == 0 else f"FAILED (rc={rc})"
+            self.log.info("GPU(s) %s: task %s %s.", allocation.gpu_indices, task_id, status)
 
-                slot.proc   = None
-                slot.pid    = None
-                slot.task   = None
-                slot.log_fh = None
+            self._release_allocation(allocation)
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 
@@ -906,16 +1040,16 @@ class Dispatcher:
                 self._reap_dead_deps(failed_ids, known_ids)   # cascade-fail tasks whose dep failed
                 deferred: set = set()              # GPUs not memory-ready this cycle
                 while self._running:
-                    gpu = self._available_gpu(exclude=deferred)
-                    if gpu is None:
+                    selection = self._select_ready_task_and_gpus(done_ids, exclude=deferred)
+                    if selection is None:
                         break
-                    task = self._next_ready_task(done_ids)
-                    if task is None:
-                        break   # no dependency-ready task right now
-                    if not self._prepare_gpu(gpu):
-                        deferred.add(gpu.index)     # memory not released yet; retry next loop
+                    task, gpus = selection
+                    ready, failed_gpu = self._prepare_gpus(gpus)
+                    if not ready:
+                        if failed_gpu is not None:
+                            deferred.add(failed_gpu)  # memory not released yet; retry next loop
                         continue
-                    self._start_task(gpu, task)
+                    self._start_task(gpus, task)
 
                 self._sleep_interruptible(poll)
 
