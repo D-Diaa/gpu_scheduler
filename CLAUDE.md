@@ -32,6 +32,8 @@ an AI agent.  Read this before issuing any commands.
 | `~/.gpu-scheduler/failed/` | Failed task JSON files |
 | `~/.gpu-scheduler/logs/` | Per-task stdout/stderr logs |
 | `~/.gpu-scheduler/exit-codes/` | Per-task exit-code sidecars used for restart recovery |
+| `~/.gpu-scheduler/requests/` | Pending live-dispatcher task action requests |
+| `~/.gpu-scheduler/request-results/` | Short-lived task action request results |
 | `~/.gpu-scheduler/dispatcher.log` | Dispatcher daemon log |
 | `~/.gpu-scheduler/dispatcher.pid` | Daemon PID (exists only while running) |
 | `~/.gpu-scheduler/dispatcher.lock` | Singleton lock held by the live dispatcher |
@@ -188,6 +190,27 @@ Note: running tasks cannot be deleted via `gpu-delete`.
 gpu-scheduler clear-queue
 ```
 
+### Retrying, deferring, and reprioritizing tasks
+
+```bash
+# Retry a failed task: move it back to queue/ with the same run parameters
+gpu-scheduler retry <failed_task_id>
+
+# Defer/preempt a running task: kill it and move it back to queue/
+gpu-scheduler defer <running_task_id>
+gpu-scheduler preempt <running_task_id>
+
+# Change a queued task's priority without changing enqueue_time
+gpu-scheduler priority <queued_task_id> -5
+gpu-scheduler set-priority <queued_task_id> 10
+```
+
+Retry and defer/preempt preserve the task ID, script, workdir, environment,
+priority, and dependencies. They clear runtime/result fields and refresh
+`enqueue_time` so the task behaves like a fresh queue entry. If the dispatcher
+is live, defer/preempt and priority changes are serialized through
+`requests/`.
+
 ### Removing a GPU from the managed pool
 
 ```bash
@@ -241,10 +264,11 @@ gpu-status --json
 compute utilization and memory bars, grouped task lists for running, queued,
 completed, and failed tasks, and lets the user select any task with Up/Down or
 `j`/`k`. Left/Right jumps between sections. Enter or Space tails the selected
-task log; Enter or Space again returns to the task list. Queue rows waiting on
-dependencies are highlighted; other queued rows are neutral. The log view also
-shows scheduler-provided environment variables and task-specific env vars. `q`
-or Esc exits.
+task log; Enter or Space again returns to the task list. `r` retries a selected
+failed task, `d` defers a selected running task, and `p` edits a selected queued
+task's priority. Queue rows waiting on dependencies are highlighted; other
+queued rows are neutral. The log view also shows scheduler-provided environment
+variables and task-specific env vars. `q` or Esc exits.
 
 ---
 
@@ -379,6 +403,10 @@ kill -HUP $(cat ~/.gpu-scheduler/dispatcher.pid)
 │   └── <task_id>.json    ← finished with rc=0
 ├── failed/
 │   └── <task_id>.json    ← finished with rc≠0
+├── requests/
+│   └── <request_id>.json ← pending dispatcher task action
+├── request-results/
+│   └── <request_id>.json ← task action result
 └── logs/
     └── <task_id>.log     ← task stdout+stderr
 ```

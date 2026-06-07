@@ -37,9 +37,10 @@ _LIB = Path(__file__).parent
 sys.path.insert(0, str(_LIB))
 from common import (
     SCHEDULER_HOME, QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
-    EXIT_CODES_DIR, CONFIG_FILE, PID_FILE, LOCK_FILE, DISPATCHER_LOG,
+    EXIT_CODES_DIR, REQUESTS_DIR, CONFIG_FILE, PID_FILE, LOCK_FILE, DISPATCHER_LOG,
     load_config, validate_config, write_task, read_task, list_tasks, sorted_queue,
-    task_ids_in, task_ids_in_all_state_dirs,
+    task_ids_in, task_ids_in_all_state_dirs, task_to_queue_record,
+    set_queued_task_priority, write_dispatcher_request_result,
 )
 
 
@@ -137,6 +138,7 @@ class Dispatcher:
         self.gpus: dict[int, GPU] = {}
         self._running          = True
         self._reload_requested = False
+        self._control_requested = False
         self._lib_dir          = Path(__file__).parent
 
         self._init_gpus()
@@ -175,6 +177,7 @@ class Dispatcher:
 
     def _handle_reload(self, signum, frame) -> None:
         self._reload_requested = True
+        self._control_requested = True
 
     def _apply_reload(self) -> None:
         self._reload_requested = False
@@ -271,9 +274,15 @@ class Dispatcher:
                 pass
         return True
 
-    def _requeue_task(self, task: dict, source_path: Path | None, note: str = "") -> None:
-        requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on")
-        requeue_task = {k: task[k] for k in requeue_keys if k in task}
+    def _requeue_task(
+        self,
+        task: dict,
+        source_path: Path | None,
+        note: str = "",
+        *,
+        fresh_enqueue_time: bool = False,
+    ) -> None:
+        requeue_task = task_to_queue_record(task, fresh_enqueue_time=fresh_enqueue_time)
         write_task(QUEUE_DIR, requeue_task)
         if source_path:
             source_path.unlink(missing_ok=True)
@@ -378,7 +387,14 @@ class Dispatcher:
             if not slot.is_free:
                 self._kill_slot(gpu, slot, requeue=True)
 
-    def _kill_slot(self, gpu: GPU, slot: Slot, requeue: bool = True) -> None:
+    def _kill_slot(
+        self,
+        gpu: GPU,
+        slot: Slot,
+        requeue: bool = True,
+        *,
+        fresh_enqueue_time: bool = False,
+    ) -> None:
         """Kill a slot's task, optionally re-enqueueing it."""
         task = slot.task
         if task is None:
@@ -422,7 +438,7 @@ class Dispatcher:
                 pass
 
         if requeue:
-            self._requeue_task(task, None)
+            self._requeue_task(task, None, fresh_enqueue_time=fresh_enqueue_time)
             self.log.info("GPU %d: task %s killed and re-enqueued.", gpu.index, task_id)
 
         t_path = task.get("_path")
@@ -434,6 +450,88 @@ class Dispatcher:
         slot.pid    = None
         slot.task   = None
         slot.log_fh = None
+
+    # ── Dispatcher request handling ──────────────────────────────────────────
+
+    def _resolve_running_slot(self, task_ref: str) -> tuple[GPU, Slot]:
+        task_ref = str(task_ref).strip()
+        if not task_ref:
+            raise ValueError("empty task ID")
+
+        matches: list[tuple[str, GPU, Slot]] = []
+        for gpu in self.gpus.values():
+            for slot in gpu.slots:
+                if slot.task is None:
+                    continue
+                task_id = slot.task.get("id", "")
+                if task_id.startswith(task_ref):
+                    matches.append((task_id, gpu, slot))
+
+        if not matches:
+            raise LookupError(f"task not found in running: {task_ref}")
+
+        unique_ids = sorted({task_id for task_id, _, _ in matches})
+        if len(unique_ids) > 1:
+            raise ValueError(f"ambiguous task prefix {task_ref!r}: {', '.join(unique_ids)}")
+
+        _, gpu, slot = matches[0]
+        return gpu, slot
+
+    def _preempt_running_task(self, task_ref: str) -> tuple[str, int]:
+        gpu, slot = self._resolve_running_slot(task_ref)
+        task_id = slot.task["id"]
+        gpu_index = gpu.index
+        self._kill_slot(gpu, slot, requeue=True, fresh_enqueue_time=True)
+        return task_id, gpu_index
+
+    def _process_dispatcher_request(self, request: dict) -> None:
+        request_id = request["id"]
+        action = request.get("action")
+        try:
+            if action == "preempt":
+                task_id, gpu_index = self._preempt_running_task(request.get("task_ref", ""))
+                write_dispatcher_request_result(
+                    request_id,
+                    ok=True,
+                    message=f"deferred {task_id} from GPU {gpu_index}",
+                    task_id=task_id,
+                    gpu_index=gpu_index,
+                )
+            elif action == "set_priority":
+                task_id, old_priority, new_priority = set_queued_task_priority(
+                    request.get("task_ref", ""),
+                    int(request.get("priority")),
+                )
+                write_dispatcher_request_result(
+                    request_id,
+                    ok=True,
+                    message=f"priority changed for {task_id}: {old_priority} -> {new_priority}",
+                    task_id=task_id,
+                    old_priority=old_priority,
+                    new_priority=new_priority,
+                )
+            else:
+                raise ValueError(f"unknown dispatcher request action: {action}")
+        except Exception as exc:
+            write_dispatcher_request_result(
+                request_id,
+                ok=False,
+                message=str(exc),
+            )
+            self.log.warning("Dispatcher request %s failed: %s", request_id, exc)
+        finally:
+            request_path = request.get("_path")
+            if request_path:
+                request_path.unlink(missing_ok=True)
+
+    def _process_dispatcher_requests(self) -> None:
+        self._control_requested = False
+        requests = sorted(
+            list_tasks(REQUESTS_DIR),
+            key=lambda request: (request.get("created_at", ""), request.get("id", "")),
+        )
+        for request in requests:
+            self._process_dispatcher_request(request)
 
     # ── Warmup management ─────────────────────────────────────────────────────
 
@@ -788,16 +886,20 @@ class Dispatcher:
                 # 1. Collect finished tasks
                 self._check_running_tasks()
 
-                # 2. Detect crashed warmup processes (will restart in step 3)
+                # 2. Apply user requests before dispatching more queued work.
+                if self._control_requested or any(REQUESTS_DIR.glob("*.json")):
+                    self._process_dispatcher_requests()
+
+                # 3. Detect crashed warmup processes (will restart below)
                 for gpu in self.gpus.values():
                     self._ensure_warmup_alive(gpu)
 
-                # 3. Start warmup on fully idle GPUs with no warmup running
+                # 4. Start warmup on fully idle GPUs with no warmup running
                 for gpu in self.gpus.values():
                     if gpu.is_idle and gpu.warmup_proc is None:
                         self._start_warmup(gpu)
 
-                # 4. Dispatch queued tasks to available GPU slots, honouring dependencies.
+                # 5. Dispatch queued tasks to available GPU slots, honouring dependencies.
                 done_ids   = task_ids_in(DONE_DIR)
                 failed_ids = task_ids_in(FAILED_DIR)
                 known_ids = task_ids_in_all_state_dirs()

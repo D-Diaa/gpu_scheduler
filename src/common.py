@@ -24,13 +24,25 @@ DONE_DIR       = SCHEDULER_HOME / "done"
 FAILED_DIR     = SCHEDULER_HOME / "failed"
 LOGS_DIR       = SCHEDULER_HOME / "logs"
 EXIT_CODES_DIR = SCHEDULER_HOME / "exit-codes"
+REQUESTS_DIR   = SCHEDULER_HOME / "requests"
+REQUEST_RESULTS_DIR = SCHEDULER_HOME / "request-results"
 LIB_DIR        = SCHEDULER_HOME / "lib"
 CONFIG_FILE    = SCHEDULER_HOME / "config.json"
 PID_FILE       = SCHEDULER_HOME / "dispatcher.pid"
 LOCK_FILE      = SCHEDULER_HOME / "dispatcher.lock"
 DISPATCHER_LOG = SCHEDULER_HOME / "dispatcher.log"
 
-ALL_DIRS = [QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR, EXIT_CODES_DIR, LIB_DIR]
+ALL_DIRS = [
+    QUEUE_DIR,
+    RUNNING_DIR,
+    DONE_DIR,
+    FAILED_DIR,
+    LOGS_DIR,
+    EXIT_CODES_DIR,
+    REQUESTS_DIR,
+    REQUEST_RESULTS_DIR,
+    LIB_DIR,
+]
 
 # ── Default config ─────────────────────────────────────────────────────────────
 
@@ -55,6 +67,9 @@ def make_task_id() -> str:
     ts = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
     suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
     return f"{ts}_{suffix}"
+
+def iso_now() -> str:
+    return datetime.now(tz=timezone.utc).isoformat()
 
 def task_id_from_arg(arg: str) -> str:
     """Accept either a full task ID or just the random suffix part."""
@@ -211,6 +226,185 @@ def resolve_task_id_prefix(task_id: str, directories=None) -> str:
     if len(unique) > 1:
         raise ValueError(f"ambiguous task prefix {task_id!r}: {', '.join(unique)}")
     return unique[0]
+
+# ── Task state actions ────────────────────────────────────────────────────────
+
+QUEUE_TASK_KEYS = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on")
+
+
+def task_to_queue_record(task: dict, *, fresh_enqueue_time: bool = False) -> dict:
+    """Return only the fields that belong in queue/ for a rerun/requeue."""
+    queued = {k: task[k] for k in QUEUE_TASK_KEYS if k in task}
+    if fresh_enqueue_time or "enqueue_time" not in queued:
+        queued["enqueue_time"] = iso_now()
+    return queued
+
+
+def _cleanup_exit_code(task_id: str) -> None:
+    (EXIT_CODES_DIR / f"{task_id}.rc").unlink(missing_ok=True)
+
+
+def retry_failed_task(task_ref: str) -> tuple[str, dict]:
+    """Move a failed task back to queue/ with a fresh enqueue timestamp."""
+    task_id = resolve_task_id_prefix(task_ref, directories=(FAILED_DIR,))
+    failed_path = FAILED_DIR / f"{task_id}.json"
+    task = read_task(failed_path)
+    if not task:
+        raise LookupError(f"failed task metadata unreadable: {task_id}")
+
+    queue_path = QUEUE_DIR / f"{task_id}.json"
+    if queue_path.exists():
+        raise FileExistsError(f"task already exists in queue: {task_id}")
+
+    queued = task_to_queue_record(task, fresh_enqueue_time=True)
+    write_task(QUEUE_DIR, queued)
+    failed_path.unlink(missing_ok=True)
+    _cleanup_exit_code(task_id)
+    return task_id, queued
+
+
+def set_queued_task_priority(task_ref: str, priority: int) -> tuple[str, int, int]:
+    """Update a queued task's priority, preserving its FIFO enqueue timestamp."""
+    task_id = resolve_task_id_prefix(task_ref, directories=(QUEUE_DIR,))
+    queue_path = QUEUE_DIR / f"{task_id}.json"
+    task = read_task(queue_path)
+    if not task:
+        raise LookupError(f"queued task metadata unreadable: {task_id}")
+
+    old_priority = int(task.get("priority", 0))
+    task = {k: v for k, v in task.items() if not k.startswith("_")}
+    task["priority"] = int(priority)
+    write_task(QUEUE_DIR, task)
+    return task_id, old_priority, int(priority)
+
+
+def _process_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, ValueError):
+        return False
+    except PermissionError:
+        return True
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        try:
+            after_name = stat.read_text().rsplit(")", 1)[1].strip()
+            if after_name.startswith("Z"):
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def kill_proc_group(pid: int, *, term_timeout: float = 8.0) -> None:
+    """Terminate a process group, escalating to SIGKILL after term_timeout."""
+    import signal
+
+    if not pid:
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        return
+
+    deadline = time.time() + max(0.0, term_timeout)
+    while time.time() < deadline and _process_alive(pid):
+        time.sleep(0.2)
+
+    if _process_alive(pid):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+
+
+def preempt_running_task_direct(task_ref: str, *, fresh_enqueue_time: bool = True) -> tuple[str, dict]:
+    """Kill a recorded running task and move it back to queue/.
+
+    This is intended for use only while the dispatcher is stopped. When it is
+    running, submit a dispatcher request so the action is serialized with the
+    scheduling loop.
+    """
+    task_id = resolve_task_id_prefix(task_ref, directories=(RUNNING_DIR,))
+    running_path = RUNNING_DIR / f"{task_id}.json"
+    task = read_task(running_path)
+    if not task:
+        raise LookupError(f"running task metadata unreadable: {task_id}")
+
+    pid = task.get("pid")
+    if pid:
+        kill_proc_group(int(pid))
+
+    queued = task_to_queue_record(task, fresh_enqueue_time=fresh_enqueue_time)
+    queue_path = QUEUE_DIR / f"{task_id}.json"
+    if queue_path.exists():
+        raise FileExistsError(f"task already exists in queue: {task_id}")
+
+    write_task(QUEUE_DIR, queued)
+    running_path.unlink(missing_ok=True)
+    _cleanup_exit_code(task_id)
+    return task_id, queued
+
+
+def submit_dispatcher_request(action: str, **payload) -> str:
+    """Write a request for the live dispatcher and return the request ID."""
+    request_id = make_task_id()
+    request = {
+        "id": request_id,
+        "action": action,
+        "created_at": iso_now(),
+        **payload,
+    }
+    write_task(REQUESTS_DIR, request)
+    return request_id
+
+
+def write_dispatcher_request_result(
+    request_id: str,
+    *,
+    ok: bool,
+    message: str,
+    **payload,
+) -> None:
+    result = {
+        "id": request_id,
+        "ok": bool(ok),
+        "message": message,
+        "created_at": iso_now(),
+        **payload,
+    }
+    write_task(REQUEST_RESULTS_DIR, result)
+
+
+def wait_dispatcher_request_result(request_id: str, timeout: float = 10.0) -> dict | None:
+    deadline = time.time() + max(0.0, timeout)
+    result_path = REQUEST_RESULTS_DIR / f"{request_id}.json"
+    while time.time() < deadline:
+        result = read_task(result_path)
+        if result:
+            return result
+        time.sleep(0.05)
+    return read_task(result_path)
+
+
+def cleanup_dispatcher_request_result(request_id: str) -> None:
+    (REQUEST_RESULTS_DIR / f"{request_id}.json").unlink(missing_ok=True)
+
+
+def signal_dispatcher() -> bool:
+    """Poke the dispatcher after writing a request or queue action."""
+    pid = read_dispatcher_pid()
+    if pid is None:
+        return False
+    import signal
+
+    try:
+        os.kill(pid, signal.SIGHUP)
+        return True
+    except ProcessLookupError:
+        return False
 
 # ── ANSI colours for terminal output ──────────────────────────────────────────
 

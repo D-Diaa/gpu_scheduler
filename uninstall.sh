@@ -5,8 +5,8 @@
 #   - ~/.local/bin/gpu-{scheduler,enqueue,delete,status}
 #   - ~/.gpu-scheduler/lib/
 #
-# The state directories (queue/, running/, done/, failed/, logs/) and
-# config.json are preserved so you can reinstall without losing history.
+# The state directories (queue/, running/, done/, failed/, logs/, requests/)
+# and config.json are preserved so you can reinstall without losing history.
 # Pass --purge to remove everything.
 
 set -euo pipefail

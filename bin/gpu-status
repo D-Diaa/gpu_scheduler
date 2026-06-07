@@ -42,12 +42,20 @@ from common import (
     QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
     load_config, validate_config, is_dispatcher_running, read_dispatcher_pid,
     list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
+    retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
+    submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
+    cleanup_dispatcher_request_result,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET,
 )
 
 
 LOG_TAIL_BYTES = 256 * 1024
 LOG_TAIL_LINES = 5000
+WATCH_LIST_HELP = (
+    "Up/Down/j/k: select  Left/Right: section  Enter/Space: log  "
+    "r: retry  d: defer  p: priority  q/Esc: quit"
+)
+WATCH_LOG_HELP = "Enter/Space: back  PgUp/PgDn: scroll  End: follow  q/Esc: quit"
 
 
 def _age(iso: str) -> str:
@@ -611,6 +619,15 @@ class _WatchState:
         self.log_follow = True
         self.snapshot: dict | None = None
         self.last_running = False
+        self.message = ""
+        self.message_attr = "muted"
+        self.message_until = 0.0
+
+
+def _set_watch_message(state: _WatchState, message: str, attr: str = "muted", ttl: float = 4.0) -> None:
+    state.message = message
+    state.message_attr = attr
+    state.message_until = time.monotonic() + ttl
 
 
 def _curses_attrs(curses):
@@ -721,18 +738,23 @@ def _draw_watch_header(screen, snapshot: dict, attrs: dict, width: int) -> int:
 
 
 def _draw_help(screen, height: int, width: int, mode: str, attrs: dict) -> None:
-    if mode == "log":
-        help_text = "Enter/Space: back  PgUp/PgDn: scroll  End: follow  q/Esc: quit"
-    else:
-        help_text = "Up/Down/j/k: select  Left/Right: section  Enter/Space: log  PgUp/PgDn Home/End: jump  q/Esc: quit"
+    help_text = WATCH_LOG_HELP if mode == "log" else WATCH_LIST_HELP
     _add_text(screen, height - 1, 0, help_text, width, attrs["muted"])
+
+
+def _draw_watch_message(screen, height: int, width: int, state: _WatchState, attrs: dict) -> None:
+    if height < 2:
+        return
+    if state.message and time.monotonic() < state.message_until:
+        attr = attrs.get(state.message_attr, attrs["muted"])
+        _add_text(screen, height - 2, 0, state.message, width, attr)
 
 
 def _draw_list_view(screen, snapshot: dict, state: _WatchState, attrs: dict, start_y: int, height: int, width: int) -> None:
     rows = _watch_task_rows(snapshot)
     _sync_watch_selection(state, rows)
     display_idx = _selected_display_index(rows, state.selected_task_id)
-    visible_height = max(1, height - start_y - 1)
+    visible_height = max(1, height - start_y - 2)
 
     if display_idx is not None:
         if display_idx < state.list_scroll:
@@ -780,7 +802,7 @@ def _draw_log_view(screen, snapshot: dict, state: _WatchState, attrs: dict, star
         detail_lines = detail_lines[:max_detail_lines]
 
     log_start_y = start_y + 2 + len(detail_lines)
-    visible_height = max(1, height - log_start_y - 1)
+    visible_height = max(1, height - log_start_y - 2)
     max_top = max(0, len(lines) - visible_height)
     if state.log_follow:
         state.log_scroll = max_top
@@ -854,6 +876,129 @@ def _jump_section(state: _WatchState, rows: list[dict], direction: int) -> None:
             return
 
 
+def _selected_watch_row(snapshot: dict, state: _WatchState) -> dict | None:
+    if snapshot is None:
+        return None
+    rows = _watch_task_rows(snapshot)
+    _sync_watch_selection(state, rows)
+    for row in _selectable_rows(rows):
+        if row.get("id") == state.selected_task_id:
+            return row
+    return None
+
+
+def _dispatcher_action(action: str, timeout: float = 10.0, **payload) -> dict | None:
+    request_id = submit_dispatcher_request(action, **payload)
+    signal_dispatcher()
+    result = wait_dispatcher_request_result(request_id, timeout=timeout)
+    if result is not None:
+        cleanup_dispatcher_request_result(request_id)
+    return result
+
+
+def _watch_retry_selected(state: _WatchState) -> bool:
+    row = _selected_watch_row(state.snapshot, state)
+    if not row or row.get("state") != "failed":
+        _set_watch_message(state, "Select a failed task to retry.", "yellow")
+        return False
+
+    task_id = row.get("id", "")
+    try:
+        retry_failed_task(task_id)
+        signal_dispatcher()
+    except Exception as exc:
+        _set_watch_message(state, f"Retry failed: {exc}", "red")
+        return False
+
+    _set_watch_message(state, f"Retried {task_id}; moved back to queue.", "green")
+    return True
+
+
+def _watch_defer_selected(state: _WatchState) -> bool:
+    row = _selected_watch_row(state.snapshot, state)
+    if not row or row.get("state") != "running":
+        _set_watch_message(state, "Select a running task to defer.", "yellow")
+        return False
+
+    task_id = row.get("id", "")
+    try:
+        if is_dispatcher_running():
+            result = _dispatcher_action("preempt", timeout=15.0, task_ref=task_id)
+            if result is None:
+                _set_watch_message(state, f"Defer requested for {task_id}; waiting for dispatcher.", "yellow")
+                return True
+            if not result.get("ok"):
+                raise RuntimeError(result.get("message", "defer request failed"))
+        else:
+            preempt_running_task_direct(task_id, fresh_enqueue_time=True)
+    except Exception as exc:
+        _set_watch_message(state, f"Defer failed: {exc}", "red")
+        return False
+
+    _set_watch_message(state, f"Deferred {task_id}; moved back to queue.", "green")
+    return True
+
+
+def _prompt_priority(screen, height: int, width: int, attrs: dict, task_id: str) -> str | None:
+    import curses
+
+    prompt = f"New priority for {task_id}: "
+    y = max(0, height - 2)
+    try:
+        screen.timeout(-1)
+        screen.move(y, 0)
+        screen.clrtoeol()
+        _add_text(screen, y, 0, prompt, width, attrs["bold"])
+        screen.refresh()
+        curses.echo()
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        raw = screen.getstr(y, min(len(prompt), max(0, width - 1)), 20)
+    except (KeyboardInterrupt, curses.error):
+        return None
+    finally:
+        screen.timeout(100)
+        curses.noecho()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+    return raw.decode("utf-8", errors="replace").strip()
+
+
+def _watch_change_priority_selected(state: _WatchState, priority: int) -> bool:
+    row = _selected_watch_row(state.snapshot, state)
+    if not row or row.get("state") != "queue":
+        _set_watch_message(state, "Select a queued task to change priority.", "yellow")
+        return False
+
+    task_id = row.get("id", "")
+    try:
+        if is_dispatcher_running():
+            result = _dispatcher_action(
+                "set_priority",
+                timeout=10.0,
+                task_ref=task_id,
+                priority=priority,
+            )
+            if result is None:
+                _set_watch_message(state, f"Priority change requested for {task_id}.", "yellow")
+                return True
+            if not result.get("ok"):
+                raise RuntimeError(result.get("message", "priority request failed"))
+        else:
+            set_queued_task_priority(task_id, priority)
+    except Exception as exc:
+        _set_watch_message(state, f"Priority change failed: {exc}", "red")
+        return False
+
+    _set_watch_message(state, f"Priority for {task_id} set to {priority}.", "green")
+    return True
+
+
 def _watch_loop(screen, args) -> bool:
     import curses
 
@@ -894,6 +1039,7 @@ def _watch_loop(screen, args) -> bool:
                 _draw_log_view(screen, state.snapshot, state, attrs, start_y, height, width)
             else:
                 _draw_list_view(screen, state.snapshot, state, attrs, start_y, height, width)
+            _draw_watch_message(screen, height, width, state, attrs)
             _draw_help(screen, height, width, state.mode, attrs)
             screen.refresh()
 
@@ -949,6 +1095,28 @@ def _watch_loop(screen, args) -> bool:
                 state.mode = "log"
                 state.log_follow = True
                 state.log_scroll = 0
+        elif key == ord("r"):
+            if _watch_retry_selected(state):
+                next_refresh = 0.0
+        elif key == ord("d"):
+            if _watch_defer_selected(state):
+                next_refresh = 0.0
+        elif key == ord("p"):
+            row = _selected_watch_row(state.snapshot, state)
+            if not row or row.get("state") != "queue":
+                _set_watch_message(state, "Select a queued task to change priority.", "yellow")
+            else:
+                raw_priority = _prompt_priority(screen, height, width, attrs, row.get("id", ""))
+                if raw_priority is None or raw_priority == "":
+                    _set_watch_message(state, "Priority change cancelled.", "muted")
+                else:
+                    try:
+                        priority = int(raw_priority)
+                    except ValueError:
+                        _set_watch_message(state, f"Invalid priority: {raw_priority!r}", "red")
+                    else:
+                        if _watch_change_priority_selected(state, priority):
+                            next_refresh = 0.0
 
     return state.last_running
 

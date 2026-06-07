@@ -61,6 +61,8 @@ mkdir -p "${SCHED_HOME}/done"
 mkdir -p "${SCHED_HOME}/failed"
 mkdir -p "${SCHED_HOME}/logs"
 mkdir -p "${SCHED_HOME}/exit-codes"
+mkdir -p "${SCHED_HOME}/requests"
+mkdir -p "${SCHED_HOME}/request-results"
 mkdir -p "${BIN_DIR}"
 
 # ── Copy library files ────────────────────────────────────────────────────────

@@ -20,7 +20,17 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.lib = self.sched / "lib"
         self.fakebin = self.home / "fakebin"
         self.fakebin.mkdir(parents=True)
-        for name in ("queue", "running", "done", "failed", "logs", "exit-codes", "lib"):
+        for name in (
+            "queue",
+            "running",
+            "done",
+            "failed",
+            "logs",
+            "exit-codes",
+            "requests",
+            "request-results",
+            "lib",
+        ):
             (self.sched / name).mkdir(parents=True, exist_ok=True)
         for src in (REPO / "src").glob("*.py"):
             shutil.copy2(src, self.lib / src.name)
@@ -300,6 +310,44 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIn("state=queue", queued_lines[0])
         self.assertIn("CUDA_VISIBLE_DEVICES=(assigned at start)", queued_lines[2])
         self.assertEqual("Task env: MODE=eval", queued_lines[3])
+
+    def test_watch_help_advertises_task_actions(self):
+        self.assertIn("r: retry", self.status.WATCH_LIST_HELP)
+        self.assertIn("d: defer", self.status.WATCH_LIST_HELP)
+        self.assertIn("p: priority", self.status.WATCH_LIST_HELP)
+
+    def test_watch_retry_and_priority_actions_update_state_files(self):
+        self.write_task(
+            "failed",
+            "failed_retry",
+            priority=3,
+            enqueue_time="2026-06-06T00:00:00+00:00",
+            end_time="2026-06-06T00:01:00+00:00",
+            returncode=2,
+            failure_note="boom",
+            env={"MODE": "train"},
+        )
+
+        state = self.status._WatchState()
+        state.snapshot = self.status._load_status_snapshot(done_limit=None, failed_limit=None)
+        state.selected_task_id = "failed_retry"
+
+        self.assertTrue(self.status._watch_retry_selected(state))
+        self.assertFalse((self.sched / "failed" / "failed_retry.json").exists())
+        queued_path = self.sched / "queue" / "failed_retry.json"
+        self.assertTrue(queued_path.exists())
+        queued = json.loads(queued_path.read_text())
+        self.assertEqual(queued["priority"], 3)
+        self.assertEqual(queued["env"], {"MODE": "train"})
+        self.assertNotIn("returncode", queued)
+        self.assertNotIn("failure_note", queued)
+        self.assertNotEqual(queued["enqueue_time"], "2026-06-06T00:00:00+00:00")
+
+        state.snapshot = self.status._load_status_snapshot(done_limit=None, failed_limit=None)
+        state.selected_task_id = "failed_retry"
+        self.assertTrue(self.status._watch_change_priority_selected(state, -4))
+        queued = json.loads(queued_path.read_text())
+        self.assertEqual(queued["priority"], -4)
 
 
 if __name__ == "__main__":

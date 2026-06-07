@@ -20,6 +20,7 @@ dependencies, and safe recovery across dispatcher restarts.
 - Optional VRAM readiness checks before dispatching the first task to an idle GPU.
 - Live GPU add/remove via config reload; removed GPUs have running tasks killed
   and requeued.
+- Failed-task retry, running-task defer/preempt, and queued-task priority edits.
 - Durable task state across dispatcher restarts.
 - Singleton dispatcher lock to prevent double scheduling.
 - Human-readable and JSON status output.
@@ -137,11 +138,26 @@ gpu-scheduler logs
 gpu-scheduler logs <task_id>
 
 gpu-scheduler clear-queue
+gpu-scheduler retry <failed_task_id>
+gpu-scheduler defer <running_task_id>
+gpu-scheduler preempt <running_task_id>
+gpu-scheduler priority <queued_task_id> -5
 gpu-scheduler kill-gpu 2
 gpu-scheduler add-gpu 3
 gpu-scheduler nuke
 gpu-scheduler nuke --yes
 ```
+
+`retry` moves a task from `failed/` back to `queue/` with the same script,
+workdir, environment, priority, and dependencies. Runtime fields such as PID,
+GPU, return code, and failure note are cleared, and `enqueue_time` is refreshed.
+
+`defer` and `preempt` are aliases. They kill a running task and put the same
+task ID back in `queue/` with its run parameters preserved and a fresh
+`enqueue_time`, so queued peers at the same priority can run first.
+
+`priority` changes the priority of a task still in `queue/` without changing
+its FIFO timestamp. Lower integers run first.
 
 `kill-gpu` removes a GPU from the managed pool. If a task is running there, it
 is killed and requeued with its original priority, enqueue time, environment,
@@ -203,9 +219,11 @@ gpu-status --json
 bars for each managed GPU, scheduler slot usage, and grouped task lists for
 running, queued, completed, and failed tasks. Use Up/Down or `j`/`k` to move,
 Left/Right to jump between sections, Enter or Space to tail the selected task
-log, Enter or Space again to return, and `q` or Esc to quit. Queue rows waiting
-on dependencies are highlighted; other queued rows are left neutral. The log
-view also shows the scheduler-provided environment and task-specific env vars.
+log, Enter or Space again to return, `r` to retry a selected failed task, `d` to
+defer a selected running task, `p` to edit a selected queued task's priority, and
+`q` or Esc to quit. Queue rows waiting on dependencies are highlighted; other
+queued rows are left neutral. The log view also shows the scheduler-provided
+environment and task-specific env vars.
 
 The JSON output is intended for scripting.
 
@@ -275,6 +293,8 @@ All runtime state is stored under `~/.gpu-scheduler/`:
 ├── failed/
 ├── logs/
 ├── exit-codes/
+├── requests/
+├── request-results/
 └── lib/
 ```
 
@@ -286,6 +306,8 @@ Task state files are JSON documents named `<task_id>.json`.
 - `failed/`: tasks that exited nonzero or were failed by scheduler policy
 - `logs/`: per-task stdout/stderr logs
 - `exit-codes/`: restart-recovery sidecars written by task launch wrappers
+- `requests/`: pending live-dispatcher task-action requests
+- `request-results/`: short-lived results for those requests
 
 ## Warmup Behavior
 
@@ -340,8 +362,7 @@ The tests run against a temporary `HOME`, fake scheduler state, and fake
 - This is a per-user scheduler, not a multi-user security boundary.
 - Tasks are Bash scripts; there is no container isolation.
 - Running tasks are not automatically killed on normal dispatcher stop.
-- Per-task wall-clock timeouts, retries, and GPU memory requests are not
-  implemented yet.
+- Per-task wall-clock timeouts and GPU memory requests are not implemented yet.
 - State is file-based and intended for local/user-home operation, not high-scale
   cluster scheduling.
 
