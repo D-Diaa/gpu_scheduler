@@ -44,6 +44,7 @@ from common import (
     list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
     kill_task_direct,
+    is_cpu_task,
     submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
     cleanup_dispatcher_request_result,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET,
@@ -122,6 +123,8 @@ def _task_gpu_indices(task: dict) -> list[int]:
 
 
 def _task_gpu_count(task: dict) -> int:
+    if is_cpu_task(task):
+        return 0
     try:
         return max(1, int(task.get("gpu_count", 1)))
     except (TypeError, ValueError):
@@ -129,6 +132,8 @@ def _task_gpu_count(task: dict) -> int:
 
 
 def _task_gpu_label(task: dict, *, pending: bool = False) -> str:
+    if is_cpu_task(task):
+        return "CPU"
     indices = _task_gpu_indices(task)
     if indices:
         joined = ",".join(str(idx) for idx in indices)
@@ -140,6 +145,8 @@ def _task_gpu_label(task: dict, *, pending: bool = False) -> str:
 
 
 def _task_slot_usage(task: dict, tasks_per_gpu: int) -> int:
+    if is_cpu_task(task):
+        return 0
     indices = _task_gpu_indices(task)
     count = max(_task_gpu_count(task), len(indices), 1)
     return count * tasks_per_gpu if count > 1 else 1
@@ -366,8 +373,12 @@ def _log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
         return [f"Task metadata unavailable for {task_id}."]
 
     gpu_indices = _task_gpu_indices(task)
-    gpu_value = ",".join(str(idx) for idx in gpu_indices) if gpu_indices else "(assigned at start)"
-    first_gpu = str(gpu_indices[0]) if gpu_indices else "(assigned at start)"
+    if is_cpu_task(task):
+        gpu_value = ""
+        first_gpu = ""
+    else:
+        gpu_value = ",".join(str(idx) for idx in gpu_indices) if gpu_indices else "(assigned at start)"
+        first_gpu = str(gpu_indices[0]) if gpu_indices else "(assigned at start)"
     scheduler_env = {
         "CUDA_VISIBLE_DEVICES": gpu_value,
         "GPU_SCHEDULER_GPU_COUNT": str(_task_gpu_count(task)),

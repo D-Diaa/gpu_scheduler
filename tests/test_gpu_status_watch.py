@@ -192,6 +192,36 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
 
         self.assertEqual(snapshot["slots"], {"total": 4, "used": 4, "free": 0})
 
+    def test_cpu_tasks_use_zero_slots_and_cpu_labels(self):
+        self.write_config()
+        self.write_task(
+            "running",
+            "run_cpu",
+            start_time="2026-06-06T00:01:00+00:00",
+            cpu=True,
+            gpu_count=0,
+            gpu_indices=[],
+            pid=11,
+        )
+        self.write_task(
+            "queue",
+            "queue_cpu",
+            enqueue_time="2026-06-06T00:02:00+00:00",
+            priority=0,
+            cpu=True,
+            gpu_count=0,
+        )
+
+        snapshot = self.status._load_status_snapshot(done_limit=0, failed_limit=0)
+        rows = self.status._watch_task_rows(snapshot)
+
+        self.assertEqual(snapshot["slots"], {"total": 4, "used": 0, "free": 4})
+        running_row = next(row for row in rows if row.get("id") == "run_cpu")
+        queue_row = next(row for row in rows if row.get("id") == "queue_cpu")
+        self.assertIn("CPU", running_row["text"])
+        self.assertIn("CPU", queue_row["text"])
+        self.assertEqual(self.status._task_slot_usage(snapshot["running"][0], 2), 0)
+
     def test_watch_section_jumps_follow_rendered_section_order(self):
         snapshot = {
             "running": [
@@ -367,6 +397,28 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIn("GPU_SCHEDULER_GPU_COUNT=1", queued_lines[2])
         self.assertIn("GPU_SCHEDULER_GPU_INDICES=(assigned at start)", queued_lines[2])
         self.assertEqual("Task env: MODE=eval", queued_lines[3])
+
+        cpu_snapshot = {
+            "running": [
+                {
+                    "id": "cpu_env",
+                    "script": "/work/cpu.sh",
+                    "workdir": "/cpu",
+                    "env": {},
+                    "cpu": True,
+                    "gpu_count": 0,
+                    "gpu_indices": [],
+                },
+            ],
+            "queue": [],
+            "done": [],
+            "failed": [],
+        }
+        cpu_lines = self.status._log_detail_lines(cpu_snapshot, "cpu_env")
+        self.assertIn("CUDA_VISIBLE_DEVICES=", cpu_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_COUNT=0", cpu_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_INDEX=", cpu_lines[2])
+        self.assertIn("GPU_SCHEDULER_GPU_INDICES=", cpu_lines[2])
 
     def test_watch_help_advertises_task_actions(self):
         self.assertIn("r: retry", self.status.WATCH_LIST_HELP)

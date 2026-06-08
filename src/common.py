@@ -197,6 +197,10 @@ def sorted_queue(tasks: list[dict]) -> list[dict]:
     """Sort tasks FIFO within each priority bucket (lower priority int = runs first)."""
     return sorted(tasks, key=lambda t: (t.get("priority", 0), t.get("enqueue_time", "")))
 
+def is_cpu_task(task: dict) -> bool:
+    """Return True for tasks explicitly queued to run without a GPU allocation."""
+    return task.get("cpu") is True
+
 def task_ids_in(directory: Path) -> set:
     """Fast set of task IDs present in a state dir (filename stems, no JSON parse)."""
     return {p.stem for p in directory.glob("*.json")}
@@ -238,6 +242,7 @@ QUEUE_TASK_KEYS = (
     "enqueue_time",
     "depends_on",
     "gpu_count",
+    "cpu",
 )
 
 

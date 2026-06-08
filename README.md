@@ -15,6 +15,8 @@ dependencies, and safe recovery across dispatcher restarts.
 - FIFO queueing within integer priority buckets.
 - Configurable GPU pool and `tasks_per_gpu` slot count.
 - Per-task GPU counts with exclusive whole-GPU allocation for multi-GPU tasks.
+- CPU-only tasks that share the same priority/dependency queue without taking a
+  GPU slot.
 - Per-task working directory, environment variables, and stdout/stderr logs.
 - Dependency support with `gpu-enqueue --after`.
 - Idle GPU warmup using a PyTorch matmul loop.
@@ -184,6 +186,7 @@ gpu-enqueue ./eval.sh --env MODEL=/ckpt/best.pt --env BATCH=64
 gpu-enqueue ./urgent.sh --priority -1
 gpu-enqueue ./sweep.sh --priority 10
 gpu-enqueue ./train_ddp.sh --gpus 2
+gpu-enqueue ./preprocess.sh --cpu
 gpu-enqueue ./eval.sh --after <task_id>
 ```
 
@@ -193,6 +196,12 @@ waits for `N` fully idle managed GPUs, reserves every slot on those GPUs, and
 runs with a comma-separated `CUDA_VISIBLE_DEVICES` value. If an earlier task at
 the same priority cannot fit yet, later same-priority tasks may backfill; lower
 priority tasks do not jump it.
+
+`--cpu` runs the task through the same dispatcher queue without reserving a GPU
+or GPU slot. CPU tasks still honor priority, FIFO order, dependencies, retries,
+defer/kill actions, and task logs. They run with `CUDA_VISIBLE_DEVICES`,
+`GPU_SCHEDULER_GPU_INDEX`, and `GPU_SCHEDULER_GPU_INDICES` set to empty strings,
+and `GPU_SCHEDULER_GPU_COUNT=0`.
 
 `--after` accepts full IDs or unique prefixes. Dependencies are stored as full
 task IDs. If any dependency fails or is deleted, queued dependents are
@@ -253,10 +262,10 @@ The dispatcher sets:
 
 | Variable | Meaning |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned physical GPU index or comma-separated indices |
+| `CUDA_VISIBLE_DEVICES` | Assigned physical GPU index/indices, or empty for `--cpu` |
 | `GPU_SCHEDULER_TASK_ID` | Full scheduler task ID |
-| `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index, kept for compatibility |
-| `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices |
+| `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index, kept for compatibility, or empty for `--cpu` |
+| `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, or empty for `--cpu` |
 | `GPU_SCHEDULER_GPU_COUNT` | Number of assigned GPUs |
 
 Inside CUDA frameworks, assigned GPUs are usually visible as local devices

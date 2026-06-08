@@ -41,7 +41,7 @@ from common import (
     load_config, validate_config, write_task, read_task, list_tasks, sorted_queue,
     task_ids_in, task_ids_in_all_state_dirs, task_to_queue_record,
     set_queued_task_priority, write_dispatcher_request_result,
-    kill_process_tree,
+    kill_process_tree, is_cpu_task,
 )
 
 
@@ -81,7 +81,7 @@ def _setup_logging() -> logging.Logger:
 # ── Slot / GPU state ──────────────────────────────────────────────────────────
 
 class Allocation:
-    """One task process and the GPU slots it reserves."""
+    """One task process and any GPU slots it reserves."""
 
     def __init__(
         self,
@@ -350,6 +350,8 @@ class Dispatcher:
             return []
 
     def _task_gpu_count(self, task: dict) -> int:
+        if is_cpu_task(task):
+            return 0
         raw_count = task.get("gpu_count")
         if raw_count is None:
             recorded = self._task_recorded_gpu_indices(task)
@@ -387,6 +389,14 @@ class Dispatcher:
     def _attach_recovered_task(self, task: dict) -> bool:
         gpu_indices = self._task_recorded_gpu_indices(task)
         pid = task.get("pid")
+        if is_cpu_task(task):
+            task["gpu_count"] = 0
+            task["gpu_indices"] = []
+            task.pop("gpu_index", None)
+            allocation = Allocation(task, [], proc=None, pid=pid, log_fh=None)
+            self.allocations[task["id"]] = allocation
+            return True
+
         missing = [idx for idx in gpu_indices if idx not in self.gpus]
         if not gpu_indices or missing:
             self.log.warning(
@@ -430,9 +440,10 @@ class Dispatcher:
 
             if self._process_alive(pid):
                 if self._attach_recovered_task(task):
+                    location = self._allocation_location(self.allocations[task_id])
                     self.log.info(
-                        "Recovered running task %s (PID %s) on GPU(s) %s.",
-                        task_id, pid, task.get("gpu_indices", [task.get("gpu_index")]),
+                        "Recovered running task %s (PID %s) on %s.",
+                        task_id, pid, location,
                     )
                 continue
 
@@ -495,9 +506,10 @@ class Dispatcher:
                 pass
 
         t_path = task.get("_path")
+        location = self._allocation_location(allocation)
         if requeue:
             self._requeue_task(task, None, fresh_enqueue_time=fresh_enqueue_time)
-            self.log.info("GPU(s) %s: task %s killed and re-enqueued.", allocation.gpu_indices, task_id)
+            self.log.info("%s: task %s killed and re-enqueued.", location, task_id)
             if t_path:
                 t_path.unlink(missing_ok=True)
         elif fail_without_returncode:
@@ -510,11 +522,16 @@ class Dispatcher:
                 if note:
                     result["failure_note"] = note
                 write_task(FAILED_DIR, result)
-            self.log.info("GPU(s) %s: task %s killed and moved to failed/.", allocation.gpu_indices, task_id)
+            self.log.info("%s: task %s killed and moved to failed/.", location, task_id)
         elif t_path:
             t_path.unlink(missing_ok=True)
         self._cleanup_exit_code(task_id)
         self._release_allocation(allocation)
+
+    def _allocation_location(self, allocation: Allocation) -> str:
+        if is_cpu_task(allocation.task):
+            return "CPU"
+        return f"GPU(s) {allocation.gpu_indices}"
 
     # ── Dispatcher request handling ──────────────────────────────────────────
 
@@ -538,12 +555,13 @@ class Dispatcher:
 
         return matches[0][1]
 
-    def _preempt_running_task(self, task_ref: str) -> tuple[str, int]:
+    def _preempt_running_task(self, task_ref: str) -> tuple[str, str, int | None]:
         allocation = self._resolve_running_allocation(task_ref)
         task_id = allocation.task["id"]
-        gpu_index = allocation.gpu_indices[0]
+        location = self._allocation_location(allocation)
+        gpu_index = allocation.gpu_indices[0] if allocation.gpu_indices else None
         self._kill_allocation(allocation, requeue=True, fresh_enqueue_time=True)
-        return task_id, gpu_index
+        return task_id, location, gpu_index
 
     def _kill_task(self, task_ref: str) -> tuple[str, str]:
         task_ref = str(task_ref).strip()
@@ -596,13 +614,15 @@ class Dispatcher:
         action = request.get("action")
         try:
             if action == "preempt":
-                task_id, gpu_index = self._preempt_running_task(request.get("task_ref", ""))
+                task_id, location, gpu_index = self._preempt_running_task(request.get("task_ref", ""))
+                payload = {"task_id": task_id, "location": location}
+                if gpu_index is not None:
+                    payload["gpu_index"] = gpu_index
                 write_dispatcher_request_result(
                     request_id,
                     ok=True,
-                    message=f"deferred {task_id} from GPU {gpu_index}",
-                    task_id=task_id,
-                    gpu_index=gpu_index,
+                    message=f"deferred {task_id} from {location}",
+                    **payload,
                 )
             elif action == "kill_task":
                 task_id, state = self._kill_task(request.get("task_ref", ""))
@@ -749,6 +769,8 @@ class Dispatcher:
         return ready
 
     def _gpu_count_failure(self, task: dict) -> tuple[int | None, str | None]:
+        if is_cpu_task(task):
+            return 0, None
         try:
             gpu_count = self._task_gpu_count(task)
         except (TypeError, ValueError):
@@ -777,6 +799,8 @@ class Dispatcher:
 
     def _find_gpus_for_task(self, gpu_count: int, exclude=frozenset()) -> list[GPU] | None:
         """Return a deterministic GPU allocation for a task if one currently fits."""
+        if gpu_count == 0:
+            return []
         if gpu_count == 1:
             candidates = [
                 gpu for gpu in self.gpus.values()
@@ -916,7 +940,11 @@ class Dispatcher:
         running_info["start_time"] = datetime.now(tz=timezone.utc).isoformat()
         running_info["gpu_count"] = gpu_count
         running_info["gpu_indices"] = gpu_indices
-        running_info["gpu_index"] = gpu_indices[0]
+        if gpu_indices:
+            running_info["gpu_index"] = gpu_indices[0]
+        else:
+            running_info["cpu"] = True
+            running_info.pop("gpu_index", None)
         running_path = RUNNING_DIR / f"{task_id}.json"
         if running_path.exists():
             self.log.error("Task %s: running file already exists; leaving queued.", task_id)
@@ -936,11 +964,12 @@ class Dispatcher:
         env = os.environ.copy()
         env.update(extra_env)
         visible_devices = ",".join(str(idx) for idx in gpu_indices)
+        first_gpu = str(gpu_indices[0]) if gpu_indices else ""
         env["CUDA_VISIBLE_DEVICES"] = visible_devices
         env["GPU_SCHEDULER_TASK_ID"] = task_id
         env["GPU_SCHEDULER_GPU_COUNT"] = str(gpu_count)
         env["GPU_SCHEDULER_GPU_INDICES"] = visible_devices
-        env["GPU_SCHEDULER_GPU_INDEX"] = str(gpu_indices[0])
+        env["GPU_SCHEDULER_GPU_INDEX"] = first_gpu
         env["GPU_SCHEDULER_SCRIPT"] = script
         env["GPU_SCHEDULER_EXIT_CODE_FILE"] = str(exit_code_file)
 
@@ -963,7 +992,8 @@ class Dispatcher:
                 start_new_session=True,
             )
         except Exception as exc:
-            self.log.error("GPU(s) %s: failed to start task %s: %s", gpu_indices, task_id, exc)
+            location = "CPU" if is_cpu_task(running_info) else f"GPU(s) {gpu_indices}"
+            self.log.error("%s: failed to start task %s: %s", location, task_id, exc)
             try:
                 if log_fh:
                     log_fh.close()
@@ -981,10 +1011,13 @@ class Dispatcher:
         self.allocations[task_id] = allocation
         self._reserve_new_allocation(allocation)
 
-        self.log.info(
-            "GPU(s) %s: started task %s (PID %d, %d GPU%s requested).",
-            gpu_indices, task_id, proc.pid, gpu_count, "" if gpu_count == 1 else "s",
-        )
+        if is_cpu_task(running_info):
+            self.log.info("CPU: started task %s (PID %d, 0 GPUs requested).", task_id, proc.pid)
+        else:
+            self.log.info(
+                "GPU(s) %s: started task %s (PID %d, %d GPU%s requested).",
+                gpu_indices, task_id, proc.pid, gpu_count, "" if gpu_count == 1 else "s",
+            )
 
     def _fail_task(self, task: dict, task_path: Path, returncode: int, note: str = "") -> None:
         self._finalize_task(task, task_path, returncode=returncode, note=note)
@@ -1024,7 +1057,7 @@ class Dispatcher:
             self._finalize_task(task, t_path, returncode=rc, note=note)
 
             status = "done" if rc == 0 else f"FAILED (rc={rc})"
-            self.log.info("GPU(s) %s: task %s %s.", allocation.gpu_indices, task_id, status)
+            self.log.info("%s: task %s %s.", self._allocation_location(allocation), task_id, status)
 
             self._release_allocation(allocation)
 

@@ -4,7 +4,7 @@ gpu-enqueue — add a bash script to the GPU scheduler queue.
 
 Usage
 -----
-  gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N] [--gpus N]
+  gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N] [--gpus N | --cpu]
 
 Arguments
 ---------
@@ -17,6 +17,7 @@ Arguments
   --priority N    Integer priority; lower numbers run first (default: 0).
                   Negative priorities are allowed (run before default tasks).
   --gpus N        Number of GPUs required by this task (default: 1).
+  --cpu           Run without reserving a GPU or GPU scheduler slot.
 
 Output
 ------
@@ -36,14 +37,17 @@ Examples
   # Request two GPUs for one task
   gpu-enqueue train_ddp.sh --gpus 2
 
+  # Run a CPU-only task through the same scheduler queue
+  gpu-enqueue preprocess.sh --cpu
+
   # Pass extra environment variables
   gpu-enqueue eval.sh --env MODEL_PATH=/checkpoints/best.pt --env BATCH_SIZE=64
 
 Environment variables set by the dispatcher (available inside the script)
 ------------------------------------------------------------------------
-  CUDA_VISIBLE_DEVICES      – assigned physical GPU index/indices
+  CUDA_VISIBLE_DEVICES      – assigned physical GPU index/indices, or empty for --cpu
   GPU_SCHEDULER_TASK_ID     – task ID
-  GPU_SCHEDULER_GPU_INDEX   – first physical GPU index (legacy alias)
+  GPU_SCHEDULER_GPU_INDEX   – first physical GPU index (legacy alias), or empty for --cpu
   GPU_SCHEDULER_GPU_INDICES – comma-separated physical GPU indices
   GPU_SCHEDULER_GPU_COUNT   – number of assigned GPUs
 """
@@ -79,8 +83,11 @@ def main() -> None:
                         help="Extra environment variable (repeatable).")
     parser.add_argument("--priority", "-p", type=int, default=0,
                         help="Priority (lower = runs first). Default: 0.")
-    parser.add_argument("--gpus", type=int, default=1,
-                        help="Number of GPUs required by this task. Default: 1.")
+    resource = parser.add_mutually_exclusive_group()
+    resource.add_argument("--gpus", type=int, default=None,
+                          help="Number of GPUs required by this task. Default: 1.")
+    resource.add_argument("--cpu", action="store_true",
+                          help="Run without reserving a GPU or GPU scheduler slot.")
     parser.add_argument("--after", "-a", action="append", default=[],
                         metavar="TASK_ID",
                         help="Task ID(s) this task depends on (repeatable; comma-separated "
@@ -88,14 +95,16 @@ def main() -> None:
                              "successfully; if any fails, this task is cascade-failed.")
     args = parser.parse_args()
 
-    if args.gpus < 1:
+    gpu_count = 0 if args.cpu else (args.gpus if args.gpus is not None else 1)
+
+    if not args.cpu and gpu_count < 1:
         die("--gpus must be >= 1")
     try:
         cfg = validate_config(load_config())
         managed_gpu_count = len(cfg.get("gpu_indices", []))
-        if managed_gpu_count and args.gpus > managed_gpu_count:
+        if not args.cpu and managed_gpu_count and gpu_count > managed_gpu_count:
             die(
-                f"--gpus {args.gpus} exceeds the managed GPU pool "
+                f"--gpus {gpu_count} exceeds the managed GPU pool "
                 f"({managed_gpu_count})"
             )
     except FileNotFoundError:
@@ -149,8 +158,10 @@ def main() -> None:
         "env":          env_dict,
         "priority":     args.priority,
         "enqueue_time": datetime.now(tz=timezone.utc).isoformat(),
-        "gpu_count":    args.gpus,
+        "gpu_count":    gpu_count,
     }
+    if args.cpu:
+        task["cpu"] = True
     if depends_on:
         task["depends_on"] = depends_on
     write_task(QUEUE_DIR, task)

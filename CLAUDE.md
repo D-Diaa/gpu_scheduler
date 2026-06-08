@@ -15,7 +15,9 @@ an AI agent.  Read this before issuing any commands.
 3. **Dispatches queued bash scripts** by priority/FIFO to GPU *slots*.
    Each GPU has `tasks_per_gpu` slots (default 1); single-GPU tasks are spread
    evenly across GPUs. Multi-GPU tasks request `gpu_count > 1`, wait for that
-   many fully idle GPUs, and reserve all slots on those GPUs.
+   many fully idle GPUs, and reserve all slots on those GPUs. CPU tasks
+   (`cpu=true`, `gpu_count=0`) follow the same queue/dependency logic without
+   reserving a GPU or slot.
 4. **Logs** each task's stdout/stderr to `~/.gpu-scheduler/logs/<task_id>.log`.
 
 ---
@@ -172,6 +174,9 @@ gpu-enqueue batch_sweep.sh --priority 10
 # Request two GPUs for one task
 gpu-enqueue train_ddp.sh --gpus 2
 
+# Run a CPU-only task through the scheduler queue
+gpu-enqueue preprocess.sh --cpu
+
 # Run only after another task succeeds
 gpu-enqueue eval.sh --after 20240527_123456_abc123
 ```
@@ -184,6 +189,11 @@ dependency fails or is deleted, queued dependents are cascade-failed.
 multi-GPU task runs only when `N` managed GPUs are fully idle and then occupies
 all slots on those GPUs. If the earliest ready task at a priority cannot fit,
 later tasks at the same priority may backfill; lower-priority tasks cannot.
+
+`--cpu` stores `cpu=true` and `gpu_count=0`. CPU tasks run without stopping
+warmup, choosing a GPU, or reserving slots. They still honor priority/FIFO,
+dependencies, retries, defer/kill, and normal task logging. Their GPU scheduler
+environment values are empty except `GPU_SCHEDULER_GPU_COUNT=0`.
 
 ### Deleting queued tasks
 
@@ -295,10 +305,10 @@ vars. `q` or Esc exits.
 
 | Variable | Value |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned GPU index/indices (e.g. `"2"` or `"0,1"`) |
+| `CUDA_VISIBLE_DEVICES` | Assigned GPU index/indices (e.g. `"2"` or `"0,1"`), empty for CPU tasks |
 | `GPU_SCHEDULER_TASK_ID` | Full task ID string |
-| `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index (legacy alias) |
-| `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices |
+| `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index (legacy alias), empty for CPU tasks |
+| `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, empty for CPU tasks |
 | `GPU_SCHEDULER_GPU_COUNT` | Number of assigned GPUs |
 
 Inside a task script, CUDA frameworks see assigned GPUs as local devices

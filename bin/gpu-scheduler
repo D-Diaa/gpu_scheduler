@@ -67,7 +67,7 @@ from common import (
     is_dispatcher_running, read_dispatcher_pid,
     list_tasks, sorted_queue, write_task,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
-    kill_task_direct, kill_process_tree,
+    kill_task_direct, kill_process_tree, is_cpu_task,
     submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
     cleanup_dispatcher_request_result,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET, die,
@@ -91,6 +91,8 @@ def _task_gpu_indices(task: dict) -> list[int]:
 
 
 def _task_gpu_label(task: dict, *, pending: bool = False) -> str:
+    if is_cpu_task(task):
+        return "CPU"
     indices = _task_gpu_indices(task)
     if indices:
         joined = ",".join(str(idx) for idx in indices)
@@ -496,7 +498,7 @@ def cmd_kill_gpu(args) -> None:
     # Dispatcher is not running; handle kill + re-enqueue manually (no race).
     running_tasks = list_tasks(RUNNING_DIR)
     matching = [t for t in running_tasks if args.gpu in _task_gpu_indices(t)]
-    requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on", "gpu_count")
+    requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on", "gpu_count", "cpu")
     for task in matching:
         pid = task.get("pid")
         if pid:

@@ -200,15 +200,77 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         default_id = self.run_cli("gpu-enqueue", script).stdout.strip()
         two_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
+        cpu_id = self.run_cli("gpu-enqueue", script, "--cpu").stdout.strip()
         invalid = self.run_cli("gpu-enqueue", script, "--gpus", "0", check=False)
         oversized = self.run_cli("gpu-enqueue", script, "--gpus", "3", check=False)
+        mixed = self.run_cli("gpu-enqueue", script, "--cpu", "--gpus", "1", check=False)
 
         self.assertEqual(self.task_json("queue", default_id)["gpu_count"], 1)
         self.assertEqual(self.task_json("queue", two_id)["gpu_count"], 2)
+        cpu_task = self.task_json("queue", cpu_id)
+        self.assertTrue(cpu_task["cpu"])
+        self.assertEqual(cpu_task["gpu_count"], 0)
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("--gpus must be >= 1", invalid.stderr)
         self.assertNotEqual(oversized.returncode, 0)
         self.assertIn("exceeds the managed GPU pool", oversized.stderr)
+        self.assertNotEqual(mixed.returncode, 0)
+        self.assertIn("not allowed with argument", mixed.stderr)
+
+    def test_cpu_task_runs_without_gpu_assignment_or_slots(self):
+        self.write_config(gpu_indices=[])
+        cpu = self.write_script(
+            "cpu_env.sh",
+            'printf "cuda=%s\\nindices=%s\\ncount=%s\\nindex=%s\\n" '
+            '"$CUDA_VISIBLE_DEVICES" "$GPU_SCHEDULER_GPU_INDICES" '
+            '"$GPU_SCHEDULER_GPU_COUNT" "$GPU_SCHEDULER_GPU_INDEX" > cpu.env\n'
+            "sleep 0.6\n",
+        )
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", cpu, "--cpu").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+
+        running = self.task_json("running", task_id)
+        self.assertTrue(running["cpu"])
+        self.assertEqual(running["gpu_count"], 0)
+        self.assertEqual(running["gpu_indices"], [])
+        self.assertNotIn("gpu_index", running)
+
+        status = json.loads(self.run_cli("gpu-status", "--json").stdout)
+        self.assertEqual(status["slots"], {"total": 0, "used": 0, "free": 0})
+
+        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        env_lines = (self.work / "cpu.env").read_text().splitlines()
+        self.assertEqual(env_lines, ["cuda=", "indices=", "count=0", "index="])
+        self.stop_dispatcher(d)
+
+    def test_cpu_tasks_backfill_same_priority_but_not_lower_priority(self):
+        self.write_config(tasks_per_gpu=1, gpu_indices=[0, 1])
+        blocker = self.write_script("cpu_prio_blocker.sh", "printf start > blocker.started\nsleep 1.1\n")
+        large = self.write_script("cpu_prio_large.sh", "printf start > large.started\nsleep 0.2\n")
+        same = self.write_script("cpu_prio_same.sh", "printf start > same_cpu.started\nsleep 0.2\n")
+        low = self.write_script("cpu_prio_low.sh", "printf start > low_cpu.started\n")
+
+        d = self.start_dispatcher()
+        blocker_id = self.run_cli("gpu-enqueue", blocker, "--priority", "-10").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{blocker_id}.json").exists())
+
+        large_id = self.run_cli("gpu-enqueue", large, "--gpus", "2").stdout.strip()
+        same_id = self.run_cli("gpu-enqueue", same, "--cpu").stdout.strip()
+        low_id = self.run_cli("gpu-enqueue", low, "--cpu", "--priority", "1").stdout.strip()
+
+        self.wait_for(lambda: (self.work / "same_cpu.started").exists(), timeout=3)
+        self.assertTrue((self.sched / "queue" / f"{large_id}.json").exists())
+        time.sleep(0.3)
+        self.assertFalse((self.work / "low_cpu.started").exists())
+        self.assertTrue((self.sched / "queue" / f"{low_id}.json").exists())
+
+        self.wait_for(lambda: (self.work / "large.started").exists(), timeout=4)
+        self.wait_for(lambda: (self.work / "low_cpu.started").exists(), timeout=4)
+        for task_id in (blocker_id, large_id, same_id, low_id):
+            self.wait_for(lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        self.stop_dispatcher(d)
 
     def test_multi_gpu_task_gets_env_and_exclusive_gpus(self):
         self.write_config(tasks_per_gpu=2, gpu_indices=[0, 1])
