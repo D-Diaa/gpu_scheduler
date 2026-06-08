@@ -371,6 +371,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
     def test_watch_help_advertises_task_actions(self):
         self.assertIn("r: retry", self.status.WATCH_LIST_HELP)
         self.assertIn("d: defer", self.status.WATCH_LIST_HELP)
+        self.assertIn("x: kill", self.status.WATCH_LIST_HELP)
         self.assertIn("p: priority", self.status.WATCH_LIST_HELP)
 
     def test_watch_retry_and_priority_actions_update_state_files(self):

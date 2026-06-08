@@ -41,6 +41,7 @@ from common import (
     load_config, validate_config, write_task, read_task, list_tasks, sorted_queue,
     task_ids_in, task_ids_in_all_state_dirs, task_to_queue_record,
     set_queued_task_priority, write_dispatcher_request_result,
+    kill_process_tree,
 )
 
 
@@ -316,13 +317,16 @@ class Dispatcher:
         self,
         task: dict,
         task_path: Path,
-        returncode: int,
+        returncode: int | None,
         note: str = "",
     ) -> None:
         task_id = task["id"]
         result = {k: v for k, v in task.items() if not k.startswith("_")}
         result["end_time"] = datetime.now(tz=timezone.utc).isoformat()
-        result["returncode"] = returncode
+        if returncode is None:
+            result.pop("returncode", None)
+        else:
+            result["returncode"] = returncode
         if note:
             result["failure_note"] = note
         dest_dir = DONE_DIR if returncode == 0 else FAILED_DIR
@@ -389,18 +393,8 @@ class Dispatcher:
                 "Recovered live task %s on unmanaged GPU(s) %s; killing and requeueing.",
                 task.get("id", "?"), missing or gpu_indices,
             )
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            deadline = time.time() + 8
-            while time.time() < deadline and self._process_alive(pid):
-                time.sleep(0.2)
-            if self._process_alive(pid):
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
+            if pid:
+                kill_process_tree(int(pid))
             self._requeue_task(task, task.get("_path"), note="assigned GPU is no longer managed")
             self._cleanup_exit_code(task["id"])
             return False
@@ -473,8 +467,10 @@ class Dispatcher:
         requeue: bool = True,
         *,
         fresh_enqueue_time: bool = False,
+        fail_without_returncode: bool = False,
+        note: str = "",
     ) -> None:
-        """Kill an allocation's task, optionally re-enqueueing it."""
+        """Kill an allocation's task, optionally re-enqueueing or failing it."""
         task = allocation.task
         if task is None:
             return
@@ -483,32 +479,14 @@ class Dispatcher:
         proc    = allocation.proc
         pid     = allocation.pid or (proc.pid if proc is not None else task.get("pid"))
 
-        if proc is not None and proc.poll() is None:
+        if pid:
+            kill_process_tree(int(pid))
+
+        if proc is not None:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                proc.wait(timeout=8)
+                proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
-                proc.wait()
-        elif pid and self._process_alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
                 pass
-            deadline = time.time() + 8
-            while time.time() < deadline and self._process_alive(pid):
-                time.sleep(0.2)
-            if self._process_alive(pid):
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
 
         if allocation.log_fh:
             try:
@@ -516,12 +494,24 @@ class Dispatcher:
             except Exception:
                 pass
 
+        t_path = task.get("_path")
         if requeue:
             self._requeue_task(task, None, fresh_enqueue_time=fresh_enqueue_time)
             self.log.info("GPU(s) %s: task %s killed and re-enqueued.", allocation.gpu_indices, task_id)
-
-        t_path = task.get("_path")
-        if t_path:
+            if t_path:
+                t_path.unlink(missing_ok=True)
+        elif fail_without_returncode:
+            if t_path:
+                self._finalize_task(task, t_path, returncode=None, note=note)
+            else:
+                result = {k: v for k, v in task.items() if not k.startswith("_")}
+                result["end_time"] = datetime.now(tz=timezone.utc).isoformat()
+                result.pop("returncode", None)
+                if note:
+                    result["failure_note"] = note
+                write_task(FAILED_DIR, result)
+            self.log.info("GPU(s) %s: task %s killed and moved to failed/.", allocation.gpu_indices, task_id)
+        elif t_path:
             t_path.unlink(missing_ok=True)
         self._cleanup_exit_code(task_id)
         self._release_allocation(allocation)
@@ -555,6 +545,52 @@ class Dispatcher:
         self._kill_allocation(allocation, requeue=True, fresh_enqueue_time=True)
         return task_id, gpu_index
 
+    def _kill_task(self, task_ref: str) -> tuple[str, str]:
+        task_ref = str(task_ref).strip()
+        if not task_ref:
+            raise ValueError("empty task ID")
+
+        running_matches = [
+            (allocation.task.get("id", ""), allocation)
+            for allocation in self.allocations.values()
+            if allocation.task.get("id", "").startswith(task_ref)
+        ]
+        queued_matches = [
+            task
+            for task in list_tasks(QUEUE_DIR)
+            if task.get("id", "").startswith(task_ref)
+        ]
+        unique_ids = sorted(
+            {task_id for task_id, _ in running_matches}
+            | {task.get("id", "") for task in queued_matches}
+        )
+        if not unique_ids:
+            raise LookupError(f"task not found in running or queue: {task_ref}")
+        if len(unique_ids) > 1:
+            raise ValueError(f"ambiguous task prefix {task_ref!r}: {', '.join(unique_ids)}")
+
+        if running_matches:
+            allocation = running_matches[0][1]
+            task_id = allocation.task["id"]
+            self._kill_allocation(
+                allocation,
+                requeue=False,
+                fail_without_returncode=True,
+                note="killed via gpu-scheduler kill",
+            )
+            return task_id, "running"
+
+        task = queued_matches[0]
+        task_id = task["id"]
+        self._finalize_task(
+            task,
+            task["_path"],
+            returncode=None,
+            note="killed before start via gpu-scheduler kill",
+        )
+        self.log.info("Queued task %s killed and moved to failed/.", task_id)
+        return task_id, "queue"
+
     def _process_dispatcher_request(self, request: dict) -> None:
         request_id = request["id"]
         action = request.get("action")
@@ -567,6 +603,15 @@ class Dispatcher:
                     message=f"deferred {task_id} from GPU {gpu_index}",
                     task_id=task_id,
                     gpu_index=gpu_index,
+                )
+            elif action == "kill_task":
+                task_id, state = self._kill_task(request.get("task_ref", ""))
+                write_dispatcher_request_result(
+                    request_id,
+                    ok=True,
+                    message=f"killed {state} task {task_id}; moved to failed",
+                    task_id=task_id,
+                    state=state,
                 )
             elif action == "set_priority":
                 task_id, old_priority, new_priority = set_queued_task_priority(

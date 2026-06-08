@@ -3,7 +3,8 @@
 gpu-delete — remove a task from the pending queue.
 
 Only queued (not-yet-started) tasks can be deleted.  Running tasks cannot be
-deleted this way; use `kill` on the process or stop the dispatcher.
+deleted this way; use `gpu-scheduler kill` to stop and fail queued/running
+tasks.
 
 Usage
 -----

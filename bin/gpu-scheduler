@@ -31,6 +31,9 @@ Commands
   defer  TASK_ID
       Kill a running task and put it back in the queue.
 
+  kill  TASK_ID
+      Kill a queued/running task and move it to failed without a return code.
+
   priority  TASK_ID  PRIORITY
       Change the priority of a queued task.
 
@@ -64,6 +67,7 @@ from common import (
     is_dispatcher_running, read_dispatcher_pid,
     list_tasks, sorted_queue, write_task,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
+    kill_task_direct, kill_process_tree,
     submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
     cleanup_dispatcher_request_result,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET, die,
@@ -325,7 +329,7 @@ def cmd_status(args) -> None:
         failed = list_tasks(FAILED_DIR)
         print(colour("  Failed tasks:", BOLD))
         for t in failed[-5:]:  # show last 5
-            rc = t.get("returncode", "?")
+            rc = t.get("returncode", "-")
             print(f"    {colour(t['id'], RED)}  rc={rc}  {t.get('script', '?')}")
 
 
@@ -410,6 +414,27 @@ def cmd_defer(args) -> None:
     print(colour("✓", GREEN), f"Deferred task {colour(task_id, CYAN)} back to the queue.")
 
 
+def cmd_kill_task(args) -> None:
+    if is_dispatcher_running():
+        request_id = submit_dispatcher_request("kill_task", task_ref=args.task_id)
+        result = _wait_for_dispatcher_action(request_id, timeout=15.0)
+        if result is None:
+            print(colour("·", GREY),
+                  f"Submitted kill request {request_id}; dispatcher has not replied yet.")
+            return
+        if not result.get("ok"):
+            die(result.get("message", "kill request failed"))
+        print(colour("✓", GREEN), result.get("message", "task killed"))
+        return
+
+    try:
+        task_id, state, _ = kill_task_direct(args.task_id)
+    except (LookupError, ValueError, ProcessLookupError, OSError) as exc:
+        _die_task_action(exc)
+    print(colour("✓", GREEN),
+          f"Killed {state} task {colour(task_id, CYAN)}; moved to failed without a return code.")
+
+
 def cmd_priority(args) -> None:
     if is_dispatcher_running():
         request_id = submit_dispatcher_request(
@@ -438,24 +463,8 @@ def cmd_priority(args) -> None:
 # ── kill-gpu ──────────────────────────────────────────────────────────────────
 
 def _kill_proc_group(pid: int) -> None:
-    """SIGTERM a process group, escalate to SIGKILL after 6 s."""
-    import time
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except (ProcessLookupError, OSError):
-        return  # already dead
-
-    for _ in range(30):
-        time.sleep(0.2)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
-    except (ProcessLookupError, OSError):
-        pass
+    """Terminate a task process tree."""
+    kill_process_tree(pid, term_timeout=6.0)
 
 
 def cmd_kill_gpu(args) -> None:
@@ -653,6 +662,13 @@ def main() -> None:
     )
     p_preempt.add_argument("task_id", metavar="TASK_ID", help="Running task ID or unique prefix.")
 
+    # kill task
+    p_kill = sub.add_parser(
+        "kill",
+        help="Kill a queued/running task and move it to failed without a return code.",
+    )
+    p_kill.add_argument("task_id", metavar="TASK_ID", help="Queued/running task ID or unique prefix.")
+
     # priority
     p_priority = sub.add_parser("priority", help="Change a queued task's priority.")
     p_priority.add_argument("task_id", metavar="TASK_ID", help="Queued task ID or unique prefix.")
@@ -697,6 +713,7 @@ def main() -> None:
         "retry":       cmd_retry,
         "defer":       cmd_defer,
         "preempt":     cmd_defer,
+        "kill":        cmd_kill_task,
         "priority":    cmd_priority,
         "set-priority": cmd_priority,
         "kill-gpu":    cmd_kill_gpu,

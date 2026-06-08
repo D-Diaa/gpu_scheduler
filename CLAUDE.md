@@ -98,6 +98,9 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
 }
 ```
 
+`gpu-scheduler kill <task_id>` intentionally moves queued/running tasks to
+`failed/` without a `returncode` field.
+
 ---
 
 ## Task IDs
@@ -201,7 +204,7 @@ Note: running tasks cannot be deleted via `gpu-delete`.
 gpu-scheduler clear-queue
 ```
 
-### Retrying, deferring, and reprioritizing tasks
+### Retrying, killing, deferring, and reprioritizing tasks
 
 ```bash
 # Retry a failed task: move it back to queue/ with the same run parameters
@@ -211,6 +214,9 @@ gpu-scheduler retry <failed_task_id>
 gpu-scheduler defer <running_task_id>
 gpu-scheduler preempt <running_task_id>
 
+# Kill a queued/running task: move it to failed/ with no returncode
+gpu-scheduler kill <queued_or_running_task_id>
+
 # Change a queued task's priority without changing enqueue_time
 gpu-scheduler priority <queued_task_id> -5
 gpu-scheduler set-priority <queued_task_id> 10
@@ -219,8 +225,9 @@ gpu-scheduler set-priority <queued_task_id> 10
 Retry and defer/preempt preserve the task ID, script, workdir, environment,
 priority, and dependencies. They clear runtime/result fields and refresh
 `enqueue_time` so the task behaves like a fresh queue entry. If the dispatcher
-is live, defer/preempt and priority changes are serialized through
-`requests/`.
+is live, defer/preempt, kill, and priority changes are serialized through
+`requests/`. Kill terminates the process tree for running tasks and records a
+failed task without a `returncode`.
 
 ### Removing a GPU from the managed pool
 
@@ -276,10 +283,11 @@ compute utilization and memory bars, grouped task lists for running, queued,
 completed, and failed tasks, and lets the user select any task with Up/Down or
 `j`/`k`. Left/Right jumps between sections. Enter or Space tails the selected
 task log; Enter or Space again returns to the task list. `r` retries a selected
-failed task, `d` defers a selected running task, and `p` edits a selected queued
-task's priority. Queue rows waiting on dependencies are highlighted; other
-queued rows are neutral. The log view also shows scheduler-provided environment
-variables and task-specific env vars. `q` or Esc exits.
+failed task, `d` defers a selected running task, `x` kills a selected queued or
+running task, and `p` edits a selected queued task's priority. Queue rows
+waiting on dependencies are highlighted; other queued rows are neutral. The log
+view also shows scheduler-provided environment variables and task-specific env
+vars. `q` or Esc exits.
 
 ---
 

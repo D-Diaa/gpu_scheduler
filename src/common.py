@@ -307,26 +307,183 @@ def _process_alive(pid: int | None) -> bool:
     return True
 
 
-def kill_proc_group(pid: int, *, term_timeout: float = 8.0) -> None:
-    """Terminate a process group, escalating to SIGKILL after term_timeout."""
+def _proc_ppid_map() -> dict[int, int]:
+    """Return a best-effort pid -> parent-pid map from /proc."""
+    by_pid: dict[int, int] = {}
+    proc_dir = Path("/proc")
+    if not proc_dir.exists():
+        return by_pid
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            after_name = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            by_pid[int(entry.name)] = int(after_name[1])
+        except Exception:
+            continue
+    return by_pid
+
+
+def _process_tree_pids(root_pid: int, known_pids: set[int] | None = None) -> set[int]:
+    """Return root_pid and all known descendants visible in /proc."""
+    roots = {int(root_pid)}
+    if known_pids:
+        roots.update(int(pid) for pid in known_pids if pid)
+
+    by_parent: dict[int, list[int]] = {}
+    for pid, ppid in _proc_ppid_map().items():
+        by_parent.setdefault(ppid, []).append(pid)
+
+    tree = set(roots)
+    frontier = list(roots)
+    while frontier:
+        parent = frontier.pop()
+        for child in by_parent.get(parent, []):
+            if child not in tree:
+                tree.add(child)
+                frontier.append(child)
+    return tree
+
+
+def _alive_processes(pids: set[int]) -> set[int]:
+    return {pid for pid in pids if _process_alive(pid)}
+
+
+def _signal_process_tree(root_pid: int, pids: set[int], sig: int) -> None:
+    """Signal a process tree, using process groups created inside that tree too."""
+    current_pid = os.getpid()
+    current_pgid = os.getpgrp()
+
+    pgids: set[int] = set()
+    for pid in pids:
+        if pid == current_pid:
+            continue
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, OSError):
+            continue
+        # The scheduler starts task roots in their own session, so the root
+        # process group is the normal way to catch subprocesses. If a child
+        # created another group where the group leader is still in this tree,
+        # signal that group as well.
+        if pid == root_pid or pgid in pids:
+            pgids.add(pgid)
+
+    for pgid in sorted(pgids):
+        if pgid == current_pgid:
+            continue
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+    for pid in sorted(pids, reverse=True):
+        if pid == current_pid:
+            continue
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+
+def kill_process_tree(pid: int, *, term_timeout: float = 8.0) -> None:
+    """Terminate a process and descendants, escalating to SIGKILL after timeout."""
     import signal
 
     if not pid:
         return
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except (ProcessLookupError, OSError):
+
+    known = _process_tree_pids(int(pid))
+    if not _alive_processes(known):
         return
 
+    _signal_process_tree(int(pid), known, signal.SIGTERM)
     deadline = time.time() + max(0.0, term_timeout)
-    while time.time() < deadline and _process_alive(pid):
+    while time.time() < deadline:
+        known = _process_tree_pids(int(pid), known)
+        alive = _alive_processes(known)
+        if not alive:
+            return
+        _signal_process_tree(int(pid), alive, signal.SIGTERM)
         time.sleep(0.2)
 
-    if _process_alive(pid):
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            pass
+    known = _process_tree_pids(int(pid), known)
+    alive = _alive_processes(known)
+    if alive:
+        _signal_process_tree(int(pid), alive, signal.SIGKILL)
+        kill_deadline = time.time() + 2.0
+        while time.time() < kill_deadline:
+            known = _process_tree_pids(int(pid), known)
+            if not _alive_processes(known):
+                return
+            time.sleep(0.1)
+
+
+def kill_proc_group(pid: int, *, term_timeout: float = 8.0) -> None:
+    """Backward-compatible wrapper for process-tree termination."""
+    kill_process_tree(pid, term_timeout=term_timeout)
+
+
+def _failed_without_returncode_record(task: dict, note: str = "") -> dict:
+    result = {k: v for k, v in task.items() if not k.startswith("_")}
+    result["end_time"] = iso_now()
+    result.pop("returncode", None)
+    if note:
+        result["failure_note"] = note
+    return result
+
+
+def _resolve_task_file_prefix(task_ref: str, directories) -> tuple[str, Path]:
+    task_ref = task_ref.strip()
+    if not task_ref:
+        raise ValueError("empty task ID")
+
+    matches: list[Path] = []
+    for directory in directories:
+        matches.extend(p for p in directory.glob("*.json") if p.stem.startswith(task_ref))
+
+    if not matches:
+        raise LookupError(f"task not found: {task_ref}")
+
+    ids = sorted({path.stem for path in matches})
+    if len(ids) > 1:
+        raise ValueError(f"ambiguous task prefix {task_ref!r}: {', '.join(ids)}")
+
+    for path in matches:
+        if path.stem == ids[0]:
+            return path.parent.name, path
+
+    raise LookupError(f"task not found: {task_ref}")
+
+
+def kill_task_direct(task_ref: str, *, note: str | None = None) -> tuple[str, str, dict]:
+    """Move a queued/running task to failed/ without recording a return code.
+
+    This is intended for use only while the dispatcher is stopped. When it is
+    running, submit a dispatcher request so the action is serialized with the
+    scheduling loop.
+    """
+    state, path = _resolve_task_file_prefix(task_ref, directories=(RUNNING_DIR, QUEUE_DIR))
+    task = read_task(path)
+    if not task:
+        raise LookupError(f"{state} task metadata unreadable: {path.stem}")
+
+    if state == RUNNING_DIR.name:
+        pid = task.get("pid")
+        if pid:
+            kill_process_tree(int(pid))
+
+    if note is None:
+        if state == QUEUE_DIR.name:
+            note = "killed before start via gpu-scheduler kill"
+        else:
+            note = "killed via gpu-scheduler kill"
+
+    result = _failed_without_returncode_record(task, note=note)
+    write_task(FAILED_DIR, result)
+    path.unlink(missing_ok=True)
+    _cleanup_exit_code(task["id"])
+    return task["id"], state, result
 
 
 def preempt_running_task_direct(task_ref: str, *, fresh_enqueue_time: bool = True) -> tuple[str, dict]:

@@ -21,7 +21,8 @@ dependencies, and safe recovery across dispatcher restarts.
 - Optional VRAM readiness checks before dispatching the first task to an idle GPU.
 - Live GPU add/remove via config reload; removed GPUs have running tasks killed
   and requeued.
-- Failed-task retry, running-task defer/preempt, and queued-task priority edits.
+- Failed-task retry, running-task defer/preempt, queued/running task kill, and
+  queued-task priority edits.
 - Durable task state across dispatcher restarts.
 - Singleton dispatcher lock to prevent double scheduling.
 - Human-readable and JSON status output.
@@ -142,6 +143,7 @@ gpu-scheduler clear-queue
 gpu-scheduler retry <failed_task_id>
 gpu-scheduler defer <running_task_id>
 gpu-scheduler preempt <running_task_id>
+gpu-scheduler kill <queued_or_running_task_id>
 gpu-scheduler priority <queued_task_id> -5
 gpu-scheduler kill-gpu 2
 gpu-scheduler add-gpu 3
@@ -156,6 +158,10 @@ GPU, return code, and failure note are cleared, and `enqueue_time` is refreshed.
 `defer` and `preempt` are aliases. They kill a running task and put the same
 task ID back in `queue/` with its run parameters preserved and a fresh
 `enqueue_time`, so queued peers at the same priority can run first.
+
+`kill` moves a queued or running task to `failed/` without writing a
+`returncode`. For running tasks, the scheduler terminates the task process tree
+before recording the failure.
 
 `priority` changes the priority of a task still in `queue/` without changing
 its FIFO timestamp. Lower integers run first.
@@ -207,7 +213,8 @@ gpu-delete <id1> <id2>
 ```
 
 Only queued tasks can be deleted. Running tasks are not stopped by
-`gpu-delete`. Deleting a queued task cascade-fails queued dependents.
+`gpu-delete`; use `gpu-scheduler kill <task_id>` to stop a queued or running
+task and mark it failed. Deleting a queued task cascade-fails queued dependents.
 
 ### `gpu-status`
 
@@ -226,10 +233,11 @@ bars for each managed GPU, scheduler slot usage, and grouped task lists for
 running, queued, completed, and failed tasks. Use Up/Down or `j`/`k` to move,
 Left/Right to jump between sections, Enter or Space to tail the selected task
 log, Enter or Space again to return, `r` to retry a selected failed task, `d` to
-defer a selected running task, `p` to edit a selected queued task's priority, and
-`q` or Esc to quit. Queue rows waiting on dependencies are highlighted; other
-queued rows are left neutral. The log view also shows the scheduler-provided
-environment and task-specific env vars.
+defer a selected running task, `x` to kill a selected queued or running task,
+`p` to edit a selected queued task's priority, and `q` or Esc to quit. Queue
+rows waiting on dependencies are highlighted; other queued rows are left
+neutral. The log view also shows the scheduler-provided environment and
+task-specific env vars.
 
 The JSON output is intended for scripting.
 

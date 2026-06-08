@@ -43,6 +43,7 @@ from common import (
     load_config, validate_config, is_dispatcher_running, read_dispatcher_pid,
     list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
+    kill_task_direct,
     submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
     cleanup_dispatcher_request_result,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET,
@@ -53,7 +54,7 @@ LOG_TAIL_BYTES = 256 * 1024
 LOG_TAIL_LINES = 5000
 WATCH_LIST_HELP = (
     "Up/Down/j/k: select  Left/Right: section  Enter/Space: log  "
-    "r: retry  d: defer  p: priority  q/Esc: quit"
+    "r: retry  d: defer  x: kill  p: priority  q/Esc: quit"
 )
 WATCH_LOG_HELP = "Enter/Space: back  PgUp/PgDn: scroll  End: follow  q/Esc: quit"
 
@@ -347,6 +348,10 @@ def _format_env_pairs(env: dict) -> str:
     return "  ".join(f"{key}={env[key]}" for key in sorted(env))
 
 
+def _returncode_label(task: dict) -> str:
+    return str(task["returncode"]) if "returncode" in task else "-"
+
+
 def _find_task_in_snapshot(snapshot: dict, task_id: str) -> tuple[str | None, dict | None]:
     for state_name in ("running", "queue", "done", "failed"):
         for task in snapshot.get(state_name, []):
@@ -525,7 +530,7 @@ def print_status(args) -> bool:
         for task in snapshot["failed"]:
             age = _age(task.get("end_time", ""))
             name = _task_name(task)
-            rc = task.get("returncode", "?")
+            rc = _returncode_label(task)
             note = task.get("failure_note", "")
             line = f"    {colour(task['id'], RED)}  rc={rc}  {name}  ({age})"
             if note:
@@ -632,7 +637,7 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
         add_task(
             "failed",
             task,
-            f"FAIL {task.get('id', '?')}  rc={task.get('returncode', '?')}  "
+            f"FAIL {task.get('id', '?')}  rc={_returncode_label(task)}  "
             f"{_task_name(task)}  {_age(task.get('end_time', ''))}{note_text}",
         )
 
@@ -993,6 +998,31 @@ def _watch_defer_selected(state: _WatchState) -> bool:
     return True
 
 
+def _watch_kill_selected(state: _WatchState) -> bool:
+    row = _selected_watch_row(state.snapshot, state)
+    if not row or row.get("state") not in {"running", "queue"}:
+        _set_watch_message(state, "Select a running or queued task to kill.", "yellow")
+        return False
+
+    task_id = row.get("id", "")
+    try:
+        if is_dispatcher_running():
+            result = _dispatcher_action("kill_task", timeout=15.0, task_ref=task_id)
+            if result is None:
+                _set_watch_message(state, f"Kill requested for {task_id}; waiting for dispatcher.", "yellow")
+                return True
+            if not result.get("ok"):
+                raise RuntimeError(result.get("message", "kill request failed"))
+        else:
+            kill_task_direct(task_id)
+    except Exception as exc:
+        _set_watch_message(state, f"Kill failed: {exc}", "red")
+        return False
+
+    _set_watch_message(state, f"Killed {task_id}; moved to failed.", "green")
+    return True
+
+
 def _prompt_priority(screen, height: int, width: int, attrs: dict, task_id: str) -> str | None:
     import curses
 
@@ -1154,6 +1184,9 @@ def _watch_loop(screen, args) -> bool:
                 next_refresh = 0.0
         elif key == ord("d"):
             if _watch_defer_selected(state):
+                next_refresh = 0.0
+        elif key == ord("x"):
+            if _watch_kill_selected(state):
                 next_refresh = 0.0
         elif key == ord("p"):
             row = _selected_watch_row(state.snapshot, state)

@@ -121,6 +121,23 @@ class SchedulerIntegrationTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("condition did not become true before timeout")
 
+    def pid_alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists():
+            try:
+                after_name = stat.read_text().rsplit(")", 1)[1].strip()
+                if after_name.startswith("Z"):
+                    return False
+            except Exception:
+                pass
+        return True
+
     def task_json(self, state: str, task_id: str) -> dict:
         return json.loads((self.sched / state / f"{task_id}.json").read_text())
 
@@ -383,6 +400,63 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertGreater(requeued["enqueue_time"], second_enqueue_time)
         self.assertEqual(requeued["script"], str(first))
         self.assertFalse((self.sched / "failed" / f"{first_id}.json").exists())
+        self.stop_dispatcher(d)
+
+    def test_kill_live_queued_task_moves_to_failed_without_returncode(self):
+        self.write_config(gpu_indices=[])
+        script = self.write_script("queued_kill.sh", "true\n")
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+
+        d = self.start_dispatcher()
+        self.run_cli("gpu-scheduler", "kill", task_id[:12])
+
+        self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
+        failed = self.task_json("failed", task_id)
+        self.assertNotIn("returncode", failed)
+        self.assertIn("killed before start", failed["failure_note"])
+        self.assertIn("end_time", failed)
+        self.assertEqual(list((self.sched / "requests").glob("*.json")), [])
+        self.assertEqual(list((self.sched / "request-results").glob("*.json")), [])
+        self.stop_dispatcher(d)
+
+    def test_kill_stopped_queued_task_moves_to_failed_without_returncode(self):
+        self.write_config()
+        script = self.write_script("stopped_queued_kill.sh", "true\n")
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+
+        self.run_cli("gpu-scheduler", "kill", task_id[:12])
+
+        self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
+        failed = self.task_json("failed", task_id)
+        self.assertNotIn("returncode", failed)
+        self.assertIn("killed before start", failed["failure_note"])
+
+    def test_kill_live_running_task_kills_child_tree_and_failed_has_no_returncode(self):
+        self.write_config(tasks_per_gpu=1)
+        script = self.write_script(
+            "running_kill_tree.sh",
+            'printf start > parent.started\n'
+            'sleep 60 & echo "$!" > child.pid\n'
+            "wait\n",
+        )
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: (self.work / "child.pid").exists())
+        child_pid = int((self.work / "child.pid").read_text().strip())
+        self.assertTrue(self.pid_alive(child_pid))
+
+        self.run_cli("gpu-scheduler", "kill", task_id[:12])
+
+        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: not self.pid_alive(child_pid), timeout=4)
+        failed = self.task_json("failed", task_id)
+        self.assertNotIn("returncode", failed)
+        self.assertIn("killed via gpu-scheduler kill", failed["failure_note"])
+        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertFalse((self.sched / "exit-codes" / f"{task_id}.rc").exists())
         self.stop_dispatcher(d)
 
     def test_dispatcher_lock_rejects_second_instance(self):
