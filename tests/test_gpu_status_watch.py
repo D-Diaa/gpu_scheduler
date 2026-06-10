@@ -425,6 +425,65 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIn("d: defer", self.status.WATCH_LIST_HELP)
         self.assertIn("x: kill", self.status.WATCH_LIST_HELP)
         self.assertIn("p: priority", self.status.WATCH_LIST_HELP)
+        self.assertIn("P: pause/resume", self.status.WATCH_LIST_HELP)
+
+    def test_sparkline_renders_levels_and_unknowns(self):
+        spark = self.status._render_sparkline([0, 50, 100, None], width=4)
+        self.assertEqual(len(spark), 4)
+        self.assertEqual(spark[0], "▁")
+        self.assertEqual(spark[2], "█")
+        self.assertEqual(spark[3], "·")
+        self.assertEqual(self.status._render_sparkline([], width=8), "")
+
+    def test_snapshot_reports_paused_state(self):
+        self.write_config()
+        snapshot = self.status._load_status_snapshot(done_limit=0, failed_limit=0)
+        self.assertFalse(snapshot["paused"])
+
+        (self.sched / "paused").write_text("2026-06-10T00:00:00+00:00\n")
+        snapshot = self.status._load_status_snapshot(done_limit=0, failed_limit=0)
+        self.assertTrue(snapshot["paused"])
+
+    def test_queue_rows_show_retry_attempts(self):
+        rows = self.status._watch_task_rows(
+            {
+                "running": [],
+                "queue": [
+                    {
+                        "id": "queue_retry",
+                        "script": "/work/q.sh",
+                        "enqueue_time": "",
+                        "priority": 0,
+                        "attempt": 2,
+                        "max_retries": 5,
+                    }
+                ],
+                "done": [],
+                "failed": [],
+                "done_ids": set(),
+                "failed_ids": set(),
+                "known_ids": {"queue_retry"},
+            }
+        )
+        queue_row = next(row for row in rows if row.get("id") == "queue_retry")
+        self.assertIn("try 2/5", queue_row["text"])
+
+    def test_task_cache_serves_unchanged_files_and_detects_changes(self):
+        self.write_task("queue", "cached_one", priority=1, enqueue_time="2026-06-06T00:00:00+00:00")
+        first = self.status._TASK_CACHE.list_tasks(self.sched / "queue")
+        self.assertEqual(first[0]["priority"], 1)
+
+        # Mutating the returned dict must not poison the cache.
+        first[0]["priority"] = 99
+        again = self.status._TASK_CACHE.list_tasks(self.sched / "queue")
+        self.assertEqual(again[0]["priority"], 1)
+
+        self.write_task("queue", "cached_one", priority=-3, enqueue_time="2026-06-06T00:00:00+00:00")
+        changed = self.status._TASK_CACHE.list_tasks(self.sched / "queue")
+        self.assertEqual(changed[0]["priority"], -3)
+
+        (self.sched / "queue" / "cached_one.json").unlink()
+        self.assertEqual(self.status._TASK_CACHE.list_tasks(self.sched / "queue"), [])
 
     def test_watch_retry_and_priority_actions_update_state_files(self):
         self.write_task(

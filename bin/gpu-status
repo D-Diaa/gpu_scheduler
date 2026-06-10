@@ -27,10 +27,12 @@ Exit codes
 import argparse
 import json as json_mod
 import os
+import queue as queue_mod
 import subprocess
 import sys
+import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,25 +41,31 @@ _LIB = Path.home() / ".gpu-scheduler" / "lib"
 sys.path.insert(0, str(_LIB))
 
 from common import (
-    QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
+    SCHEDULER_HOME, QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
     load_config, validate_config, is_dispatcher_running, read_dispatcher_pid,
     list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
     kill_task_direct,
-    is_cpu_task,
+    is_cpu_task, is_paused, set_paused, format_duration,
     submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
     cleanup_dispatcher_request_result,
+    TaskDirCache,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET,
 )
+
+# Re-parsing every JSON in done/ + failed/ on each refresh is what made the
+# old watch mode crawl once history grew; this cache only re-reads changed files.
+_TASK_CACHE = TaskDirCache()
 
 
 LOG_TAIL_BYTES = 256 * 1024
 LOG_TAIL_LINES = 5000
 WATCH_LIST_HELP = (
     "Up/Down/j/k: select  Left/Right: section  Enter/Space: log  "
-    "r: retry  d: defer  x: kill  p: priority  q/Esc: quit"
+    "r: retry  d: defer  x: kill  p: priority  P: pause/resume  q/Esc: quit"
 )
 WATCH_LOG_HELP = "Enter/Space: back  PgUp/PgDn: scroll  End: follow  q/Esc: quit"
+GPU_HISTORY_LEN = 60
 
 
 def _age(iso: str) -> str:
@@ -144,6 +152,29 @@ def _task_gpu_label(task: dict, *, pending: bool = False) -> str:
     return "GPU ?"
 
 
+def _task_retry_label(task: dict) -> str:
+    """' try 2/3' for tasks that have been auto-retried, else ''."""
+    try:
+        attempt = int(task.get("attempt", 0) or 0)
+        max_retries = int(task.get("max_retries", 0) or 0)
+    except (TypeError, ValueError):
+        return ""
+    if attempt <= 0:
+        return ""
+    return f"  try {attempt}/{max_retries}" if max_retries else f"  try {attempt}"
+
+
+def _task_timeout_label(task: dict) -> str:
+    raw = task.get("timeout")
+    try:
+        timeout = float(raw)
+    except (TypeError, ValueError):
+        return ""
+    if timeout <= 0:
+        return ""
+    return f"timeout {format_duration(timeout)}"
+
+
 def _task_slot_usage(task: dict, tasks_per_gpu: int) -> int:
     if is_cpu_task(task):
         return 0
@@ -196,10 +227,10 @@ def _load_status_snapshot(
         cfg = {"error": str(exc)}
         config_error = f"invalid config: {exc}"
 
-    rtasks = sorted(list_tasks(RUNNING_DIR), key=_running_sort_key)
-    qtasks = sorted_queue(list_tasks(QUEUE_DIR))
-    dtasks = sorted(list_tasks(DONE_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
-    ftasks = sorted(list_tasks(FAILED_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
+    rtasks = sorted(_TASK_CACHE.list_tasks(RUNNING_DIR), key=_running_sort_key)
+    qtasks = sorted_queue(_TASK_CACHE.list_tasks(QUEUE_DIR))
+    dtasks = sorted(_TASK_CACHE.list_tasks(DONE_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
+    ftasks = sorted(_TASK_CACHE.list_tasks(FAILED_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
 
     gpus = cfg.get("gpu_indices", [])
     tpg = cfg.get("tasks_per_gpu", 1)
@@ -215,6 +246,7 @@ def _load_status_snapshot(
         },
         "config": cfg,
         "config_error": config_error,
+        "paused": is_paused(),
         "slots": {
             "total": len(gpus) * tpg,
             "used": used_slots,
@@ -324,6 +356,31 @@ def _render_bar(ratio: float | None, width: int = 12) -> str:
     return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
 
 
+_SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+
+def _render_sparkline(values, width: int = 24) -> str:
+    """Render a utilization history (0-100 ints, None = unknown) as a sparkline."""
+    vals = list(values)[-width:]
+    out = []
+    for v in vals:
+        if v is None:
+            out.append("·")
+        else:
+            v = min(100, max(0, int(v)))
+            out.append(_SPARK_CHARS[min(len(_SPARK_CHARS) - 1, v * len(_SPARK_CHARS) // 101)])
+    return "".join(out)
+
+
+def _gpu_activity(index: int, slots_used: int) -> str:
+    """busy / warm / idle, inferred from running slots and the warmup pidfile."""
+    if slots_used > 0:
+        return "busy"
+    if (SCHEDULER_HOME / f"warmup_{index}.pid").exists():
+        return "warm"
+    return "idle"
+
+
 def _mib_to_gib(value: int | None) -> str:
     if value is None:
         return "--"
@@ -390,12 +447,24 @@ def _log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
     if not isinstance(extra_env, dict):
         extra_env = {}
 
-    return [
+    lines = [
         f"Task: {task.get('id', task_id)}  state={state_name or '?'}  script={task.get('script', '?')}",
         f"Workdir: {task.get('workdir', str(Path.home()))}",
         f"Scheduler env: {_format_env_pairs(scheduler_env)}",
         f"Task env: {_format_env_pairs(extra_env)}",
     ]
+    extras = []
+    timeout_text = _task_timeout_label(task)
+    if timeout_text:
+        extras.append(timeout_text)
+    retry_text = _task_retry_label(task).strip()
+    if retry_text:
+        extras.append(retry_text)
+    if task.get("last_failure"):
+        extras.append(f"last failure: {task['last_failure']}")
+    if extras:
+        lines.append("Limits: " + "  ".join(extras))
+    return lines
 
 
 def _read_log_tail(
@@ -456,6 +525,8 @@ def print_status(args) -> bool:
         print(colour("● Dispatcher running", GREEN, BOLD) + f"  (PID {pid})")
     else:
         print(colour("○ Dispatcher stopped", RED, BOLD))
+    if snapshot.get("paused"):
+        print(colour("‖ Dispatching PAUSED", YELLOW, BOLD) + "  (resume with: gpu-scheduler resume)")
 
     cfg = snapshot["config"]
     if snapshot["config_error"]:
@@ -506,6 +577,9 @@ def print_status(args) -> bool:
             name = _task_name(task)
             prio = task.get("priority", 0)
             pstr = f" [p={prio}]" if prio != 0 else ""
+            retry = _task_retry_label(task).strip()
+            if retry:
+                pstr += colour(f" [{retry}]", YELLOW)
             gstr = ""
             if _task_gpu_count(task) != 1:
                 gstr = f" [{_task_gpu_label(task, pending=True)}]"
@@ -574,6 +648,7 @@ def print_json_status() -> bool:
             "pid": pid,
         },
         "config": cfg,
+        "paused": is_paused(),
         "slots": {
             "total": len(gpus) * tpg,
             "used": used_slots,
@@ -606,11 +681,15 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
     running = snapshot["running"]
     add_header("Running", len(running))
     for task in running:
+        extras = _task_retry_label(task)
+        timeout_text = _task_timeout_label(task)
+        if timeout_text:
+            extras += f"  {timeout_text}"
         add_task(
             "running",
             task,
             f"RUN  {task.get('id', '?')}  {_task_gpu_label(task)}  "
-            f"pid={task.get('pid', '?')}  {_task_name(task)}  {_age(task.get('start_time', ''))}",
+            f"pid={task.get('pid', '?')}{extras}  {_task_name(task)}  {_age(task.get('start_time', ''))}",
         )
 
     queue = snapshot["queue"]
@@ -627,7 +706,7 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
         add_task(
             "queue",
             task,
-            f"QUE  {task.get('id', '?')}  {prio_text}  {gpu_text}  "
+            f"QUE  {task.get('id', '?')}  {prio_text}{_task_retry_label(task)}  {gpu_text}  "
             f"{_task_name(task)}  {_age(task.get('enqueue_time', ''))}{dep_text}",
         )
 
@@ -692,6 +771,7 @@ class _WatchState:
         self.list_scroll = 0
         self.log_scroll = 0
         self.log_follow = True
+        self.log_visible_height = 1
         self.snapshot: dict | None = None
         self.last_running = False
         self.message = ""
@@ -750,7 +830,10 @@ def _add_text(screen, y: int, x: int, text: str, width: int, attr: int = 0) -> N
         pass
 
 
-def _draw_gpu_line(screen, y: int, width: int, gpu_idx: int, slots_used: int, slots_total: int, metric: dict) -> None:
+def _draw_gpu_line(
+    screen, y: int, width: int, gpu_idx: int, slots_used: int, slots_total: int,
+    metric: dict, history=None, attrs: dict | None = None,
+) -> None:
     util = metric.get("gpu_util")
     mem_used = metric.get("mem_used")
     mem_total = metric.get("mem_total")
@@ -760,15 +843,20 @@ def _draw_gpu_line(screen, y: int, width: int, gpu_idx: int, slots_used: int, sl
     if mem_used is not None and mem_total:
         mem_ratio = mem_used / mem_total
 
+    activity = _gpu_activity(gpu_idx, slots_used)
     util_text = "--%" if util is None else f"{util:3d}%"
     mem_text = f"{_mib_to_gib(mem_used)}/{_mib_to_gib(mem_total)} GB"
     free_text = f"{_mib_to_gib(mem_free)} GB free"
+    spark = f" {_render_sparkline(history, 24)}" if history else ""
     line = (
-        f"GPU {gpu_idx:<3} slots {slots_used}/{slots_total}  "
-        f"util {_render_bar(util_ratio, 10)} {util_text}  "
+        f"GPU {gpu_idx:<3} {activity:<4} slots {slots_used}/{slots_total}  "
+        f"util {_render_bar(util_ratio, 10)} {util_text}{spark}  "
         f"mem {_render_bar(mem_ratio, 14)} {mem_text}  {free_text}"
     )
-    _add_text(screen, y, 0, line, width)
+    attr = 0
+    if attrs:
+        attr = {"busy": attrs["green"], "warm": attrs["yellow"]}.get(activity, attrs["muted"])
+    _add_text(screen, y, 0, line, width, attr)
 
 
 def _draw_watch_header(screen, snapshot: dict, attrs: dict, width: int) -> int:
@@ -782,6 +870,9 @@ def _draw_watch_header(screen, snapshot: dict, attrs: dict, width: int) -> int:
         status_attr = attrs["red"] | attrs["bold"]
     stamp = snapshot["timestamp"].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     _add_text(screen, 0, 0, f"gpu-status --watch  {status}", width, status_attr)
+    if snapshot.get("paused"):
+        paused_x = len(f"gpu-status --watch  {status}") + 2
+        _add_text(screen, 0, paused_x, "‖ PAUSED", width - paused_x, attrs["yellow"] | attrs["bold"])
     _add_text(screen, 0, max(0, width - len(stamp) - 1), stamp, len(stamp) + 1, attrs["muted"])
 
     if snapshot["config_error"]:
@@ -801,8 +892,13 @@ def _draw_watch_header(screen, snapshot: dict, attrs: dict, width: int) -> int:
 
     y = 2
     metrics = snapshot.get("gpu_metrics") or {}
+    history = snapshot.get("gpu_history") or {}
     for gpu_idx in gpus:
-        _draw_gpu_line(screen, y, width, gpu_idx, by_gpu.get(gpu_idx, 0), tpg, metrics.get(gpu_idx, _unknown_gpu_metric(gpu_idx)))
+        _draw_gpu_line(
+            screen, y, width, gpu_idx, by_gpu.get(gpu_idx, 0), tpg,
+            metrics.get(gpu_idx, _unknown_gpu_metric(gpu_idx)),
+            history.get(gpu_idx), attrs,
+        )
         y += 1
     return y + 1
 
@@ -859,13 +955,16 @@ def _draw_list_view(screen, snapshot: dict, state: _WatchState, attrs: dict, sta
         _add_text(screen, start_y, 0, "No tasks in running, queue, failed, or done.", width, attrs["muted"])
 
 
-def _draw_log_view(screen, snapshot: dict, state: _WatchState, attrs: dict, start_y: int, height: int, width: int) -> None:
+def _draw_log_view(screen, snapshot: dict, state: _WatchState, attrs: dict, start_y: int, height: int, width: int, log_cache=None) -> None:
     task_id = state.log_task_id or state.selected_task_id
     if not task_id:
         _add_text(screen, start_y, 0, "No task selected.", width, attrs["muted"])
         return
 
-    exists, lines, log_path = _read_log_tail(task_id)
+    if log_cache is not None:
+        exists, lines, log_path = log_cache.read(task_id)
+    else:
+        exists, lines, log_path = _read_log_tail(task_id)
     detail_lines = _log_detail_lines(snapshot, task_id)
     max_detail_lines = max(0, height - start_y - 5)
     if len(detail_lines) > max_detail_lines:
@@ -873,6 +972,7 @@ def _draw_log_view(screen, snapshot: dict, state: _WatchState, attrs: dict, star
 
     log_start_y = start_y + 2 + len(detail_lines)
     visible_height = max(1, height - log_start_y - 2)
+    state.log_visible_height = visible_height
     max_top = max(0, len(lines) - visible_height)
     if state.log_follow:
         state.log_scroll = max_top
@@ -1054,7 +1154,7 @@ def _prompt_priority(screen, height: int, width: int, attrs: dict, task_id: str)
     except (KeyboardInterrupt, curses.error):
         return None
     finally:
-        screen.timeout(100)
+        screen.timeout(50)
         curses.noecho()
         try:
             curses.curs_set(0)
@@ -1094,6 +1194,124 @@ def _watch_change_priority_selected(state: _WatchState, priority: int) -> bool:
     return True
 
 
+class _SnapshotWorker(threading.Thread):
+    """Builds status snapshots (disk + nvidia-smi) off the UI thread.
+
+    The curses loop only ever renders the latest completed snapshot, so
+    cursor movement stays instant no matter how slow nvidia-smi or the
+    state directories are.
+    """
+
+    def __init__(self, done_limit: int | None, failed_limit: int | None):
+        super().__init__(daemon=True, name="gpu-status-snapshot")
+        self._done_limit = done_limit
+        self._failed_limit = failed_limit
+        self._lock = threading.Lock()
+        self._snapshot: dict | None = None
+        self._wake = threading.Event()
+        self._stopped = threading.Event()
+        self._history: dict[int, deque] = {}
+
+    def run(self) -> None:
+        while not self._stopped.is_set():
+            interval = 1.0
+            try:
+                snap = _load_status_snapshot(
+                    done_limit=self._done_limit,
+                    failed_limit=self._failed_limit,
+                    include_gpu_metrics=True,
+                )
+                for idx, metric in (snap.get("gpu_metrics") or {}).items():
+                    dq = self._history.setdefault(idx, deque(maxlen=GPU_HISTORY_LEN))
+                    dq.append(metric.get("gpu_util"))
+                snap["gpu_history"] = {idx: list(dq) for idx, dq in self._history.items()}
+                with self._lock:
+                    self._snapshot = snap
+                interval = _watch_refresh_interval(snap)
+            except Exception:
+                pass
+            self._wake.wait(timeout=interval)
+            self._wake.clear()
+
+    def latest(self) -> dict | None:
+        with self._lock:
+            return self._snapshot
+
+    def force_refresh(self) -> None:
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._wake.set()
+
+
+class _ActionWorker(threading.Thread):
+    """Runs task actions (retry/defer/kill/priority) off the UI thread.
+
+    Defer/kill wait up to 15 s for the dispatcher's reply; doing that on the
+    UI thread is what used to freeze the whole display.
+    """
+
+    def __init__(self, snapshot_worker: _SnapshotWorker):
+        super().__init__(daemon=True, name="gpu-status-actions")
+        self._queue: queue_mod.Queue = queue_mod.Queue()
+        self._snapshot_worker = snapshot_worker
+
+    def run(self) -> None:
+        while True:
+            fn = self._queue.get()
+            if fn is None:
+                return
+            try:
+                fn()
+            except Exception:
+                pass
+            self._snapshot_worker.force_refresh()
+
+    def submit(self, fn) -> None:
+        self._queue.put(fn)
+
+    def stop(self) -> None:
+        self._queue.put(None)
+
+
+class _LogTailCache:
+    """Re-read the displayed log tail only when the file actually changes."""
+
+    def __init__(self):
+        self._task_id: str | None = None
+        self._sig = None
+        self._result = None
+
+    def read(self, task_id: str):
+        log_path = LOGS_DIR / f"{task_id}.log"
+        try:
+            st = log_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if task_id == self._task_id and sig == self._sig and self._result is not None:
+            return self._result
+        self._task_id = task_id
+        self._sig = sig
+        self._result = _read_log_tail(task_id)
+        return self._result
+
+
+def _watch_toggle_pause(state: _WatchState) -> None:
+    try:
+        if is_paused():
+            set_paused(False)
+            signal_dispatcher()
+            _set_watch_message(state, "Dispatching resumed.", "green")
+        else:
+            set_paused(True)
+            signal_dispatcher()
+            _set_watch_message(state, "Dispatching paused — queue will not drain.", "yellow")
+    except Exception as exc:
+        _set_watch_message(state, f"Pause toggle failed: {exc}", "red")
+
+
 def _watch_loop(screen, args) -> bool:
     import curses
 
@@ -1102,119 +1320,135 @@ def _watch_loop(screen, args) -> bool:
     except curses.error:
         pass
     screen.nodelay(False)
-    screen.timeout(100)
+    screen.timeout(50)
     attrs = _curses_attrs(curses)
     state = _WatchState()
-    next_refresh = 0.0
 
     done_limit = _watch_history_limit(args.done)
     failed_limit = _watch_history_limit(args.failed)
 
-    while True:
-        start_y = 0
-        now = time.monotonic()
-        if state.snapshot is None or now >= next_refresh:
-            state.snapshot = _load_status_snapshot(
-                done_limit=done_limit,
-                failed_limit=failed_limit,
-                include_gpu_metrics=True,
-            )
-            state.last_running = state.snapshot["dispatcher"]["running"]
-            next_refresh = now + _watch_refresh_interval(state.snapshot)
+    snapshot_worker = _SnapshotWorker(done_limit, failed_limit)
+    snapshot_worker.start()
+    action_worker = _ActionWorker(snapshot_worker)
+    action_worker.start()
+    log_cache = _LogTailCache()
 
-        height, width = screen.getmaxyx()
-        screen.erase()
-        if height < 8 or width < 50:
-            _add_text(screen, 0, 0, "Terminal too small for gpu-status --watch.", width, attrs["yellow"])
-            _draw_help(screen, height, width, state.mode, attrs)
-            screen.refresh()
-        else:
-            start_y = _draw_watch_header(screen, state.snapshot, attrs, width)
-            if state.mode == "log":
-                _draw_log_view(screen, state.snapshot, state, attrs, start_y, height, width)
+    def run_action(fn, *fn_args) -> None:
+        _set_watch_message(state, "Working…", "muted", ttl=20.0)
+        action_worker.submit(lambda: fn(*fn_args))
+
+    try:
+        while True:
+            start_y = 0
+            snap = snapshot_worker.latest()
+            if snap is not None:
+                state.snapshot = snap
+                state.last_running = snap["dispatcher"]["running"]
+
+            height, width = screen.getmaxyx()
+            screen.erase()
+            if state.snapshot is None:
+                _add_text(screen, 0, 0, "Loading scheduler state…", width, attrs["muted"])
+                _draw_help(screen, height, width, state.mode, attrs)
+                screen.refresh()
+            elif height < 8 or width < 50:
+                _add_text(screen, 0, 0, "Terminal too small for gpu-status --watch.", width, attrs["yellow"])
+                _draw_help(screen, height, width, state.mode, attrs)
+                screen.refresh()
             else:
-                _draw_list_view(screen, state.snapshot, state, attrs, start_y, height, width)
-            _draw_watch_message(screen, height, width, state, attrs)
-            _draw_help(screen, height, width, state.mode, attrs)
-            screen.refresh()
-
-        try:
-            key = screen.getch()
-        except KeyboardInterrupt:
-            break
-        if key == -1:
-            continue
-        if key in (ord("q"), 27, 3):
-            break
-
-        if state.mode == "log":
-            visible_height = max(1, height - start_y - 3)
-            if key in (ord("\n"), ord("\r"), ord(" ")):
-                state.mode = "list"
-                state.log_follow = True
-            elif key == curses.KEY_PPAGE:
-                state.log_follow = False
-                state.log_scroll = max(0, state.log_scroll - visible_height)
-            elif key == curses.KEY_NPAGE:
-                state.log_scroll += visible_height
-                state.log_follow = False
-            elif key == curses.KEY_HOME:
-                state.log_follow = False
-                state.log_scroll = 0
-            elif key == curses.KEY_END:
-                state.log_follow = True
-            continue
-
-        rows = _watch_task_rows(state.snapshot)
-        _sync_watch_selection(state, rows)
-        page = max(1, height - start_y - 2)
-        if key in (curses.KEY_DOWN, ord("j")):
-            _move_selection(state, rows, 1)
-        elif key in (curses.KEY_UP, ord("k")):
-            _move_selection(state, rows, -1)
-        elif key == curses.KEY_RIGHT:
-            _jump_section(state, rows, 1)
-        elif key == curses.KEY_LEFT:
-            _jump_section(state, rows, -1)
-        elif key == curses.KEY_NPAGE:
-            _move_selection(state, rows, page)
-        elif key == curses.KEY_PPAGE:
-            _move_selection(state, rows, -page)
-        elif key == curses.KEY_HOME:
-            _jump_selection(state, rows, 0)
-        elif key == curses.KEY_END:
-            _jump_selection(state, rows, len(_selectable_rows(rows)) - 1)
-        elif key in (ord("\n"), ord("\r"), ord(" ")):
-            if state.selected_task_id:
-                state.log_task_id = state.selected_task_id
-                state.mode = "log"
-                state.log_follow = True
-                state.log_scroll = 0
-        elif key == ord("r"):
-            if _watch_retry_selected(state):
-                next_refresh = 0.0
-        elif key == ord("d"):
-            if _watch_defer_selected(state):
-                next_refresh = 0.0
-        elif key == ord("x"):
-            if _watch_kill_selected(state):
-                next_refresh = 0.0
-        elif key == ord("p"):
-            row = _selected_watch_row(state.snapshot, state)
-            if not row or row.get("state") != "queue":
-                _set_watch_message(state, "Select a queued task to change priority.", "yellow")
-            else:
-                raw_priority = _prompt_priority(screen, height, width, attrs, row.get("id", ""))
-                if raw_priority is None or raw_priority == "":
-                    _set_watch_message(state, "Priority change cancelled.", "muted")
+                start_y = _draw_watch_header(screen, state.snapshot, attrs, width)
+                if state.mode == "log":
+                    _draw_log_view(screen, state.snapshot, state, attrs, start_y, height, width,
+                                   log_cache=log_cache)
                 else:
-                    try:
-                        priority = int(raw_priority)
-                    except ValueError:
-                        _set_watch_message(state, f"Invalid priority: {raw_priority!r}", "red")
+                    _draw_list_view(screen, state.snapshot, state, attrs, start_y, height, width)
+                _draw_watch_message(screen, height, width, state, attrs)
+                _draw_help(screen, height, width, state.mode, attrs)
+                screen.refresh()
+
+            try:
+                key = screen.getch()
+            except KeyboardInterrupt:
+                break
+            if key == -1:
+                continue
+            if key in (ord("q"), 27, 3):
+                break
+            if state.snapshot is None:
+                continue
+
+            if key == ord("P"):
+                _watch_toggle_pause(state)
+                snapshot_worker.force_refresh()
+                continue
+
+            if state.mode == "log":
+                visible_height = max(1, state.log_visible_height)
+                if key in (ord("\n"), ord("\r"), ord(" ")):
+                    state.mode = "list"
+                    state.log_follow = True
+                elif key == curses.KEY_PPAGE:
+                    state.log_follow = False
+                    state.log_scroll = max(0, state.log_scroll - visible_height)
+                elif key == curses.KEY_NPAGE:
+                    state.log_scroll += visible_height
+                    state.log_follow = False
+                elif key == curses.KEY_HOME:
+                    state.log_follow = False
+                    state.log_scroll = 0
+                elif key == curses.KEY_END:
+                    state.log_follow = True
+                continue
+
+            rows = _watch_task_rows(state.snapshot)
+            _sync_watch_selection(state, rows)
+            page = max(1, height - start_y - 2)
+            if key in (curses.KEY_DOWN, ord("j")):
+                _move_selection(state, rows, 1)
+            elif key in (curses.KEY_UP, ord("k")):
+                _move_selection(state, rows, -1)
+            elif key == curses.KEY_RIGHT:
+                _jump_section(state, rows, 1)
+            elif key == curses.KEY_LEFT:
+                _jump_section(state, rows, -1)
+            elif key == curses.KEY_NPAGE:
+                _move_selection(state, rows, page)
+            elif key == curses.KEY_PPAGE:
+                _move_selection(state, rows, -page)
+            elif key == curses.KEY_HOME:
+                _jump_selection(state, rows, 0)
+            elif key == curses.KEY_END:
+                _jump_selection(state, rows, len(_selectable_rows(rows)) - 1)
+            elif key in (ord("\n"), ord("\r"), ord(" ")):
+                if state.selected_task_id:
+                    state.log_task_id = state.selected_task_id
+                    state.mode = "log"
+                    state.log_follow = True
+                    state.log_scroll = 0
+            elif key == ord("r"):
+                run_action(_watch_retry_selected, state)
+            elif key == ord("d"):
+                run_action(_watch_defer_selected, state)
+            elif key == ord("x"):
+                run_action(_watch_kill_selected, state)
+            elif key == ord("p"):
+                row = _selected_watch_row(state.snapshot, state)
+                if not row or row.get("state") != "queue":
+                    _set_watch_message(state, "Select a queued task to change priority.", "yellow")
+                else:
+                    raw_priority = _prompt_priority(screen, height, width, attrs, row.get("id", ""))
+                    if raw_priority is None or raw_priority == "":
+                        _set_watch_message(state, "Priority change cancelled.", "muted")
                     else:
-                        if _watch_change_priority_selected(state, priority):
-                            next_refresh = 0.0
+                        try:
+                            priority = int(raw_priority)
+                        except ValueError:
+                            _set_watch_message(state, f"Invalid priority: {raw_priority!r}", "red")
+                        else:
+                            run_action(_watch_change_priority_selected, state, priority)
+    finally:
+        snapshot_worker.stop()
+        action_worker.stop()
 
     return state.last_running
 

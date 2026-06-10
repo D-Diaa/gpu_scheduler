@@ -28,7 +28,7 @@ sys.path.insert(0, str(_LIB))
 
 from common import (
     QUEUE_DIR, RUNNING_DIR, FAILED_DIR,
-    list_tasks, write_task,
+    list_tasks, write_task, signal_dispatcher,
     colour, GREEN, RED, YELLOW, GREY, die,
 )
 
@@ -55,7 +55,7 @@ def _cascade_fail_dependents(deleted_id: str) -> None:
 def delete_task(task_id: str) -> str | None:
     """
     Attempt to delete a queued task.
-    Returns True on success, False on failure (prints reason).
+    Returns the deleted task's full ID, or None on failure (prints reason).
     """
     matches = _find_in_queue(task_id)
 
@@ -102,6 +102,11 @@ def main() -> None:
 
     for tid in deleted:
         _cascade_fail_dependents(tid)
+
+    if deleted:
+        # Wake the dispatcher so any pending reservation for a deleted task
+        # is released immediately.
+        signal_dispatcher()
 
     sys.exit(0 if ok else 1)
 

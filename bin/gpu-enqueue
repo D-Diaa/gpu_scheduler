@@ -4,7 +4,8 @@ gpu-enqueue — add a bash script to the GPU scheduler queue.
 
 Usage
 -----
-  gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N] [--gpus N | --cpu]
+  gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N]
+              [--gpus N | --cpu] [--timeout DUR] [--retries N] [--after ID]
 
 Arguments
 ---------
@@ -18,6 +19,10 @@ Arguments
                   Negative priorities are allowed (run before default tasks).
   --gpus N        Number of GPUs required by this task (default: 1).
   --cpu           Run without reserving a GPU or GPU scheduler slot.
+  --timeout DUR   Kill the task if it runs longer than DUR
+                  (seconds, or duration like 90s / 15m / 2h / 1h30m).
+  --retries N     Auto-requeue the task up to N times if it exits nonzero
+                  or times out (default: 0).
 
 Output
 ------
@@ -65,7 +70,8 @@ sys.path.insert(0, str(_LIB))
 from common import (
     QUEUE_DIR, SCHEDULER_HOME,
     make_task_id, write_task, resolve_task_id_prefix,
-    is_dispatcher_running, load_config, validate_config,
+    load_config, validate_config,
+    parse_duration, signal_dispatcher,
     colour, YELLOW, BOLD, GREEN, die,
 )
 
@@ -88,6 +94,12 @@ def main() -> None:
                           help="Number of GPUs required by this task. Default: 1.")
     resource.add_argument("--cpu", action="store_true",
                           help="Run without reserving a GPU or GPU scheduler slot.")
+    parser.add_argument("--timeout", "-t", default=None, metavar="DUR",
+                        help="Kill the task if it runs longer than DUR "
+                             "(seconds or e.g. 90s, 15m, 2h, 1h30m).")
+    parser.add_argument("--retries", "-r", type=int, default=0, metavar="N",
+                        help="Auto-requeue up to N times on nonzero exit or timeout "
+                             "(default: 0).")
     parser.add_argument("--after", "-a", action="append", default=[],
                         metavar="TASK_ID",
                         help="Task ID(s) this task depends on (repeatable; comma-separated "
@@ -99,6 +111,15 @@ def main() -> None:
 
     if not args.cpu and gpu_count < 1:
         die("--gpus must be >= 1")
+
+    timeout_seconds = None
+    if args.timeout is not None:
+        try:
+            timeout_seconds = parse_duration(args.timeout)
+        except ValueError as exc:
+            die(str(exc))
+    if args.retries < 0:
+        die("--retries must be >= 0")
     try:
         cfg = validate_config(load_config())
         managed_gpu_count = len(cfg.get("gpu_indices", []))
@@ -164,11 +185,17 @@ def main() -> None:
         task["cpu"] = True
     if depends_on:
         task["depends_on"] = depends_on
+    if timeout_seconds is not None:
+        task["timeout"] = timeout_seconds
+    if args.retries > 0:
+        task["max_retries"] = args.retries
     write_task(QUEUE_DIR, task)
 
     print(task_id)
 
-    if not is_dispatcher_running():
+    # Poke the dispatcher so the task dispatches immediately instead of on
+    # the next poll tick.
+    if not signal_dispatcher():
         print(colour("warning: dispatcher is not running – start it with: gpu-scheduler start", YELLOW),
               file=sys.stderr)
 

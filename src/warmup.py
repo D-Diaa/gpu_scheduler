@@ -121,10 +121,11 @@ def main() -> None:
     # After each matmul (duration T), sleep T/3 so compute/(compute+idle) = 75 %.
     # On OOM during the matmul, shrink matrices by 10 % and keep going.
     iteration = 0
+    C = None
     while True:
         try:
             t0 = time.perf_counter()
-            _ = torch.mm(A, B)
+            C = torch.mm(A, B)
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - t0
 
@@ -141,9 +142,11 @@ def main() -> None:
                 time.sleep(1)
                 continue
 
-            # OOM during matmul: free current tensors and retry at 90 % size
+            # OOM during matmul: free current tensors and retry at 90 % size.
+            # C may be unbound if the very first matmul OOMed.
             print(f"[warmup] OOM during matmul – shrinking matrices", flush=True)
-            del A, B, _
+            del A, B
+            C = None
             torch.cuda.empty_cache()
             time.sleep(1)
 

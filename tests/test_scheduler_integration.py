@@ -42,6 +42,10 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.env["HOME"] = str(self.home)
         self.env["PATH"] = f"{self.fakebin}:{self.env.get('PATH', '')}"
         self.env["PYTHONUNBUFFERED"] = "1"
+        # Keep test warmups off real GPUs: warmup.py parks itself when torch
+        # is unavailable, which still exercises the spawn/SIGTERM lifecycle.
+        (self.fakebin / "torch.py").write_text("raise ImportError('torch disabled in tests')\n")
+        self.env["PYTHONPATH"] = str(self.fakebin)
         self.dispatchers: list[subprocess.Popen] = []
 
     def tearDown(self):
@@ -64,11 +68,13 @@ class SchedulerIntegrationTests(unittest.TestCase):
                 pass
         self.tmp.cleanup()
 
-    def write_config(self, *, tasks_per_gpu=1, ready_free_frac=0.0, ready_timeout=0.2, gpu_indices=None):
+    def write_config(self, *, tasks_per_gpu=1, ready_free_frac=0.0, ready_timeout=0.2,
+                     gpu_indices=None, poll_interval=0.05, warmup_enabled=True):
         cfg = {
             "gpu_indices": [0] if gpu_indices is None else gpu_indices,
             "warmup_gb": 0.0,
-            "poll_interval": 0.05,
+            "warmup_enabled": warmup_enabled,
+            "poll_interval": poll_interval,
             "tasks_per_gpu": tasks_per_gpu,
             "gpu_ready_free_frac": ready_free_frac,
             "gpu_ready_timeout": ready_timeout,
@@ -519,6 +525,158 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
         self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
         self.assertFalse((self.sched / "exit-codes" / f"{task_id}.rc").exists())
+        self.stop_dispatcher(d)
+
+    def test_timeout_kills_overrunning_task(self):
+        self.write_config(tasks_per_gpu=1)
+        script = self.write_script("overrun.sh", "printf start > overrun.started\nsleep 30\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script, "--timeout", "1").stdout.strip()
+        self.assertEqual(self.task_json("queue", task_id)["timeout"], 1.0)
+
+        self.wait_for(lambda: (self.work / "overrun.started").exists(), timeout=4)
+        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=6)
+        failed = self.task_json("failed", task_id)
+        self.assertNotIn("returncode", failed)
+        self.assertIn("timed out after 1s", failed["failure_note"])
+        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.stop_dispatcher(d)
+
+    def test_enqueue_timeout_accepts_durations_and_rejects_garbage(self):
+        self.write_config()
+        script = self.write_script("durations.sh", "true\n")
+
+        task_id = self.run_cli("gpu-enqueue", script, "--timeout", "1h30m").stdout.strip()
+        self.assertEqual(self.task_json("queue", task_id)["timeout"], 5400.0)
+
+        bad = self.run_cli("gpu-enqueue", script, "--timeout", "soon", check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("invalid duration", bad.stderr)
+
+    def test_retries_requeue_failing_task_until_success(self):
+        self.write_config(tasks_per_gpu=1)
+        script = self.write_script(
+            "flaky.sh",
+            'n=$(cat flaky.count 2>/dev/null || echo 0)\n'
+            "n=$((n + 1))\n"
+            'printf "%s" "$n" > flaky.count\n'
+            '[ "$n" -ge 3 ] || exit 7\n',
+        )
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script, "--retries", "5").stdout.strip()
+
+        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=8)
+        done = self.task_json("done", task_id)
+        self.assertEqual(done["attempt"], 2)
+        self.assertEqual(done["max_retries"], 5)
+        self.assertIn("rc=7", done["last_failure"])
+        self.assertEqual((self.work / "flaky.count").read_text(), "3")
+        self.assertEqual(list((self.sched / "failed").glob("*.json")), [])
+        self.stop_dispatcher(d)
+
+    def test_retries_exhausted_lands_in_failed(self):
+        self.write_config(tasks_per_gpu=1)
+        script = self.write_script(
+            "always_fail.sh",
+            'n=$(cat fail.count 2>/dev/null || echo 0)\n'
+            'printf "%s" "$((n + 1))" > fail.count\n'
+            "exit 3\n",
+        )
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script, "--retries", "2").stdout.strip()
+
+        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=8)
+        failed = self.task_json("failed", task_id)
+        self.assertEqual(failed["returncode"], 3)
+        self.assertEqual(failed["attempt"], 2)
+        self.assertEqual((self.work / "fail.count").read_text(), "3")  # 1 try + 2 retries
+        self.stop_dispatcher(d)
+
+    def test_pause_holds_queue_and_resume_drains_it(self):
+        self.write_config()
+        script = self.write_script("paused.sh", "printf start > paused.started\n")
+
+        d = self.start_dispatcher()
+        self.run_cli("gpu-scheduler", "pause")
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+
+        time.sleep(0.5)
+        self.assertTrue((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertFalse((self.work / "paused.started").exists())
+        status = json.loads(self.run_cli("gpu-status", "--json").stdout)
+        self.assertTrue(status["paused"])
+
+        self.run_cli("gpu-scheduler", "resume")
+        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        status = json.loads(self.run_cli("gpu-status", "--json").stdout)
+        self.assertFalse(status["paused"])
+        self.stop_dispatcher(d)
+
+    def test_enqueue_wakes_dispatcher_before_poll_interval(self):
+        # With a long poll interval, the SIGHUP poke from gpu-enqueue must
+        # dispatch the task long before the next scheduled tick.
+        self.write_config(poll_interval=10.0)
+        script = self.write_script("instant.sh", "printf start > instant.started\n")
+
+        d = self.start_dispatcher()
+        time.sleep(0.5)   # let the dispatcher settle into its long sleep
+        t0 = time.time()
+        self.run_cli("gpu-enqueue", script)
+        self.wait_for(lambda: (self.work / "instant.started").exists(), timeout=3)
+        self.assertLess(time.time() - t0, 3.0)
+        self.stop_dispatcher(d)
+
+    def test_memory_gate_does_not_block_other_dispatch(self):
+        # A GPU that never frees memory must not stall the scheduling loop:
+        # CPU work keeps flowing while the GPU task waits at its gate.
+        self.write_config(ready_free_frac=0.9, ready_timeout=5.0)
+        fake_smi = self.fakebin / "nvidia-smi"
+        fake_smi.write_text('#!/usr/bin/env bash\necho "100, 1000"\n')   # 10% free
+        fake_smi.chmod(0o755)
+        gpu_task = self.write_script("gated.sh", "printf start > gated.started\n")
+        cpu_task = self.write_script("cpu_flow.sh", "printf start > cpu_flow.started\n")
+
+        d = self.start_dispatcher()
+        gpu_id = self.run_cli("gpu-enqueue", gpu_task).stdout.strip()
+        cpu_id = self.run_cli("gpu-enqueue", cpu_task, "--cpu").stdout.strip()
+
+        self.wait_for(lambda: (self.sched / "done" / f"{cpu_id}.json").exists(), timeout=3)
+        self.assertFalse((self.work / "gated.started").exists())
+        self.assertTrue((self.sched / "queue" / f"{gpu_id}.json").exists())
+        self.stop_dispatcher(d)
+
+    def test_pending_gated_task_can_be_killed_immediately(self):
+        # Killing a task that is stuck behind a memory gate must work right
+        # away — with the old blocking loop this request sat for 30 s.
+        self.write_config(ready_free_frac=0.9, ready_timeout=30.0)
+        fake_smi = self.fakebin / "nvidia-smi"
+        fake_smi.write_text('#!/usr/bin/env bash\necho "100, 1000"\n')
+        fake_smi.chmod(0o755)
+        script = self.write_script("gated_kill.sh", "true\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+        time.sleep(0.6)   # let the launch reserve its slot and start gating
+
+        t0 = time.time()
+        self.run_cli("gpu-scheduler", "kill", task_id[:12])
+        self.assertLess(time.time() - t0, 5.0)
+        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=3)
+        failed = self.task_json("failed", task_id)
+        self.assertNotIn("returncode", failed)
+        self.stop_dispatcher(d)
+
+    def test_no_warmup_config_disables_warmup_processes(self):
+        self.write_config(warmup_enabled=False)
+        script = self.write_script("nowarm.sh", "true\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        self.assertFalse((self.sched / "warmup_0.pid").exists())
         self.stop_dispatcher(d)
 
     def test_dispatcher_lock_rejects_second_instance(self):

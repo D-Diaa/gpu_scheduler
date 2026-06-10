@@ -19,8 +19,13 @@ Commands
   status
       Short summary: dispatcher state, GPU states, queue depth.
 
-  logs   [TASK_ID]
+  pause / resume
+      Pause or resume dispatching of queued tasks.  Running tasks and
+      warmup are unaffected; the queue simply stops draining.
+
+  logs   [TASK_ID] [-f]
       Print the dispatcher log, or a task's stdout/stderr log.
+      -f follows the log (like tail -f).
 
   clear-queue
       Delete all pending tasks from the queue.
@@ -68,6 +73,7 @@ from common import (
     list_tasks, sorted_queue, write_task,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
     kill_task_direct, kill_process_tree, is_cpu_task,
+    is_paused, set_paused,
     submit_dispatcher_request, signal_dispatcher, wait_dispatcher_request_result,
     cleanup_dispatcher_request_result,
     colour, BOLD, GREEN, RED, YELLOW, CYAN, GREY, RESET, die,
@@ -129,6 +135,8 @@ def cmd_init(args) -> None:
     cfg["gpu_indices"] = gpu_indices
     if args.warmup_gb is not None:
         cfg["warmup_gb"] = float(args.warmup_gb)
+    if args.no_warmup:
+        cfg["warmup_enabled"] = False
     if args.poll is not None:
         cfg["poll_interval"] = float(args.poll)
     if args.tasks_per_gpu is not None:
@@ -143,6 +151,7 @@ def cmd_init(args) -> None:
     except ValueError as exc:
         die(str(exc))
     print(colour("✓", GREEN, BOLD), f"Initialised ~/.gpu-scheduler/ with GPU indices: {gpu_indices}")
+    print(f"  warmup:        {'enabled' if cfg.get('warmup_enabled', True) else 'disabled'}")
     print(f"  warmup_gb:     {cfg['warmup_gb']}")
     print(f"  poll_interval: {cfg['poll_interval']}s")
     print(f"  tasks_per_gpu: {cfg['tasks_per_gpu']}")
@@ -282,6 +291,8 @@ def cmd_status(args) -> None:
         print(colour(f"● Dispatcher running", GREEN, BOLD), f"(PID {pid})")
     else:
         print(colour("○ Dispatcher stopped", RED, BOLD))
+    if is_paused():
+        print(colour("‖ Dispatching PAUSED", YELLOW, BOLD), "(resume with: gpu-scheduler resume)")
 
     # Config
     try:
@@ -337,6 +348,51 @@ def cmd_status(args) -> None:
 
 # ── logs ──────────────────────────────────────────────────────────────────────
 
+def _stream_file(path: Path) -> None:
+    """Copy a file to stdout in chunks (don't slurp multi-GB logs into RAM)."""
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+
+
+def _tail_lines(path: Path, n: int) -> list[str]:
+    """Last n lines of a file, reading only its tail."""
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        block = 1 << 16
+        data = b""
+        while size > 0 and data.count(b"\n") <= n:
+            step = min(block, size)
+            size -= step
+            fh.seek(size)
+            data = fh.read(step) + data
+            if size == 0:
+                break
+    return data.decode("utf-8", errors="replace").splitlines()[-n:]
+
+
+def _follow_file(path: Path) -> None:
+    """tail -f: print appended data until interrupted."""
+    import time
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        try:
+            while True:
+                chunk = fh.read()
+                if chunk:
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                else:
+                    time.sleep(0.2)
+        except KeyboardInterrupt:
+            pass
+
+
 def cmd_logs(args) -> None:
     if args.task_id:
         # Task log
@@ -349,14 +405,40 @@ def cmd_logs(args) -> None:
             if len(matches) > 1:
                 die("Ambiguous task/log prefix: " + ", ".join(sorted(m.stem for m in matches)))
             log = matches[0]
-        print(log.read_text(), end="")
+        if args.follow:
+            print("\n".join(_tail_lines(log, getattr(args, "n", 100))))
+            _follow_file(log)
+        else:
+            _stream_file(log)
     else:
         # Dispatcher log
         if not DISPATCHER_LOG.exists():
             die(f"No dispatcher log at {DISPATCHER_LOG}")
         n = getattr(args, "n", 100)
-        lines = DISPATCHER_LOG.read_text().splitlines()
-        print("\n".join(lines[-n:]))
+        print("\n".join(_tail_lines(DISPATCHER_LOG, n)))
+        if args.follow:
+            _follow_file(DISPATCHER_LOG)
+
+
+# ── pause / resume ────────────────────────────────────────────────────────────
+
+def cmd_pause(args) -> None:
+    if is_paused():
+        print(colour("·", GREY), "Dispatching is already paused.")
+        return
+    set_paused(True)
+    signal_dispatcher()
+    print(colour("‖", YELLOW, BOLD), "Dispatching paused. Running tasks continue; "
+          "the queue stops draining until: gpu-scheduler resume")
+
+
+def cmd_resume(args) -> None:
+    if not is_paused():
+        print(colour("·", GREY), "Dispatching is not paused.")
+        return
+    set_paused(False)
+    signal_dispatcher()
+    print(colour("✓", GREEN), "Dispatching resumed.")
 
 
 # ── clear-queue ───────────────────────────────────────────────────────────────
@@ -614,6 +696,8 @@ def main() -> None:
                         help="Comma-separated GPU indices, e.g. 0,1,2")
     p_init.add_argument("--warmup-gb", type=float, default=None,
                         help="Warmup matmul size in GB. Default 0 = auto (80%% of free GPU VRAM).")
+    p_init.add_argument("--no-warmup", action="store_true",
+                        help="Disable the idle-GPU warmup matmul entirely.")
     p_init.add_argument("--poll", type=float, default=None,
                         help=f"Dispatcher poll interval in seconds (default: {DEFAULT_CONFIG['poll_interval']})")
     p_init.add_argument("--tasks-per-gpu", type=int, default=None,
@@ -643,7 +727,13 @@ def main() -> None:
     p_logs.add_argument("task_id", nargs="?", default=None,
                         help="Task ID (prefix OK). Omit for dispatcher log.")
     p_logs.add_argument("-n", type=int, default=100,
-                        help="Lines to show from dispatcher log (default: 100).")
+                        help="Lines to show from the log tail (default: 100).")
+    p_logs.add_argument("-f", "--follow", action="store_true",
+                        help="Follow the log as it grows (like tail -f).")
+
+    # pause / resume
+    sub.add_parser("pause", help="Pause dispatching of queued tasks.")
+    sub.add_parser("resume", help="Resume dispatching of queued tasks.")
 
     # clear-queue
     sub.add_parser("clear-queue", help="Delete all pending tasks from the queue.")
@@ -711,6 +801,8 @@ def main() -> None:
         "restart":     cmd_restart,
         "status":      cmd_status,
         "logs":        cmd_logs,
+        "pause":       cmd_pause,
+        "resume":      cmd_resume,
         "clear-queue": cmd_clear_queue,
         "retry":       cmd_retry,
         "defer":       cmd_defer,

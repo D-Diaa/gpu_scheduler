@@ -31,6 +31,7 @@ CONFIG_FILE    = SCHEDULER_HOME / "config.json"
 PID_FILE       = SCHEDULER_HOME / "dispatcher.pid"
 LOCK_FILE      = SCHEDULER_HOME / "dispatcher.lock"
 DISPATCHER_LOG = SCHEDULER_HOME / "dispatcher.log"
+PAUSED_FILE    = SCHEDULER_HOME / "paused"
 
 ALL_DIRS = [
     QUEUE_DIR,
@@ -49,6 +50,7 @@ ALL_DIRS = [
 DEFAULT_CONFIG = {
     "gpu_indices":         [],    # List of GPU indices owned by the scheduler
     "warmup_gb":           0.0,   # Warmup target GB; 0 = auto (80 % of free GPU VRAM)
+    "warmup_enabled":      True,  # Keep idle GPUs warm with a background matmul
     "poll_interval":       1.0,   # Seconds between dispatcher loop iterations
     "tasks_per_gpu":       1,     # Max concurrent tasks per GPU (slots per GPU)
     # Before dispatching a task, require the GPU's free VRAM to be at least this
@@ -74,6 +76,47 @@ def iso_now() -> str:
 def task_id_from_arg(arg: str) -> str:
     """Accept either a full task ID or just the random suffix part."""
     return arg.strip()
+
+# ── Durations ──────────────────────────────────────────────────────────────────
+
+_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms]?)", re.IGNORECASE)
+_DURATION_UNITS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+def parse_duration(text: str) -> float:
+    """Parse '90', '90s', '15m', '2h', '1h30m', '1.5h' → seconds."""
+    text = str(text).strip()
+    if not text:
+        raise ValueError("empty duration")
+    pos = 0
+    total = 0.0
+    for match in _DURATION_RE.finditer(text):
+        if match.start() != pos:
+            break
+        total += float(match.group(1)) * _DURATION_UNITS[match.group(2).lower()]
+        pos = match.end()
+    if pos != len(text) or total <= 0:
+        raise ValueError(f"invalid duration: {text!r} (try 90, 90s, 15m, 2h, 1h30m)")
+    return total
+
+def format_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m" + (f"{seconds % 60}s" if seconds % 60 else "")
+    return f"{seconds // 3600}h" + (f"{(seconds % 3600) // 60}m" if seconds % 3600 else "")
+
+# ── Pause / resume ─────────────────────────────────────────────────────────────
+
+def is_paused() -> bool:
+    return PAUSED_FILE.exists()
+
+def set_paused(paused: bool) -> None:
+    if paused:
+        SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
+        PAUSED_FILE.write_text(iso_now() + "\n")
+    else:
+        PAUSED_FILE.unlink(missing_ok=True)
 
 # ── Config I/O ─────────────────────────────────────────────────────────────────
 
@@ -125,6 +168,7 @@ def validate_config(cfg: dict) -> dict:
     normalized["gpu_indices"] = gpu_indices
     normalized["poll_interval"] = poll_interval
     normalized["warmup_gb"] = warmup_gb
+    normalized["warmup_enabled"] = bool(cfg.get("warmup_enabled", DEFAULT_CONFIG["warmup_enabled"]))
     normalized["tasks_per_gpu"] = tasks_per_gpu
     normalized["gpu_ready_free_frac"] = ready_frac
     normalized["gpu_ready_timeout"] = ready_timeout
@@ -193,6 +237,51 @@ def list_tasks(directory: Path) -> list[dict]:
             tasks.append(t)
     return tasks
 
+
+class TaskDirCache:
+    """mtime+size-keyed cache of parsed task JSON files.
+
+    State dirs like done/ grow without bound; re-parsing every file each poll
+    is what made frequent status refreshes expensive. Unchanged files are
+    served from memory; callers get shallow copies so cached entries stay
+    pristine.
+    """
+
+    def __init__(self):
+        self._cache: dict[str, tuple[int, int, dict]] = {}
+
+    def list_tasks(self, directory: Path) -> list[dict]:
+        tasks: list[dict] = []
+        seen: set[str] = set()
+        prefix = str(directory) + os.sep
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return tasks
+        for entry in entries:
+            if not entry.name.endswith(".json") or entry.name.startswith("."):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            seen.add(entry.path)
+            cached = self._cache.get(entry.path)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                task = cached[2]
+            else:
+                task = read_task(Path(entry.path))
+                if not task or "id" not in task:
+                    continue
+                self._cache[entry.path] = (st.st_mtime_ns, st.st_size, task)
+            t = dict(task)
+            t["_path"] = Path(entry.path)
+            tasks.append(t)
+        # Evict entries for files deleted from this directory.
+        for key in [k for k in self._cache if k.startswith(prefix) and k not in seen]:
+            del self._cache[key]
+        return tasks
+
 def sorted_queue(tasks: list[dict]) -> list[dict]:
     """Sort tasks FIFO within each priority bucket (lower priority int = runs first)."""
     return sorted(tasks, key=lambda t: (t.get("priority", 0), t.get("enqueue_time", "")))
@@ -243,6 +332,9 @@ QUEUE_TASK_KEYS = (
     "depends_on",
     "gpu_count",
     "cpu",
+    "timeout",
+    "max_retries",
+    "attempt",
 )
 
 
@@ -427,6 +519,13 @@ def kill_process_tree(pid: int, *, term_timeout: float = 8.0) -> None:
 def kill_proc_group(pid: int, *, term_timeout: float = 8.0) -> None:
     """Backward-compatible wrapper for process-tree termination."""
     kill_process_tree(pid, term_timeout=term_timeout)
+
+
+# Public aliases so the dispatcher can drive tree termination incrementally
+# (one signalling pass per loop tick) instead of blocking in kill_process_tree.
+process_tree_pids = _process_tree_pids
+signal_process_tree = _signal_process_tree
+alive_processes = _alive_processes
 
 
 def _failed_without_returncode_record(task: dict, note: str = "") -> dict:
