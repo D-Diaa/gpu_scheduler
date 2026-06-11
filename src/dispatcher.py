@@ -85,6 +85,20 @@ def _warmup_pid_file(gpu_index: int) -> Path:
     return SCHEDULER_HOME / f"warmup_{gpu_index}.pid"
 
 
+def _pid_is_warmup(pid: int) -> bool:
+    """True only if the PID's command line is actually a warmup.py process.
+
+    Warmup pidfiles can outlive a crashed dispatcher; by the time we read one
+    the PID may have been recycled by an unrelated process, which we must not
+    kill.
+    """
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ")
+        return b"warmup.py" in cmd
+    except OSError:
+        return False
+
+
 def _kill_orphaned_warmups(gpu_indices: list) -> None:
     """Kill warmup processes left over from a previous unclean shutdown."""
     for idx in gpu_indices:
@@ -93,10 +107,11 @@ def _kill_orphaned_warmups(gpu_indices: list) -> None:
             continue
         try:
             pid = int(pid_file.read_text().strip())
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass
+            if _pid_is_warmup(pid):
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
         except Exception:
             pass
         pid_file.unlink(missing_ok=True)
@@ -448,6 +463,10 @@ class Dispatcher:
         self._was_paused       = is_paused()
         self._next_results_gc  = 0.0
         self._metrics          = MetricsSampler(self.log)
+        # Anti-starvation bookkeeping for blocked multi-GPU tasks:
+        # task_id -> monotonic time it was first seen ready-but-unfittable.
+        self._blocked_since: dict[str, float] = {}
+        self._drain_announced: set[str] = set()
 
         self._init_gpus()
         self._recover_running_tasks()
@@ -518,6 +537,8 @@ class Dispatcher:
         self.config["gpu_ready_timeout"]   = new_cfg.get("gpu_ready_timeout", 30.0)
         self.config["metrics_interval"]    = new_cfg.get(
             "metrics_interval", DEFAULT_CONFIG["metrics_interval"])
+        self.config["multi_gpu_drain_sec"] = new_cfg.get(
+            "multi_gpu_drain_sec", DEFAULT_CONFIG["multi_gpu_drain_sec"])
 
         # tasks_per_gpu: grow slots immediately; shrink is advisory (drain in place)
         new_tpg = new_cfg.get("tasks_per_gpu", 1)
@@ -1564,12 +1585,21 @@ class Dispatcher:
                 self._fail_task(task, task["_path"], returncode=-2, note=note)
                 self.log.warning("Task %s cascade-failed (%s).", task["id"], note)
 
-    def _find_gpus_for_task(self, gpu_count: int) -> list[GPU] | None:
-        """Return a deterministic GPU allocation for a task if one currently fits."""
+    def _find_gpus_for_task(
+        self, gpu_count: int, exclude: set[int] = frozenset()
+    ) -> list[GPU] | None:
+        """Return a deterministic GPU allocation for a task if one currently fits.
+
+        `exclude` holds GPUs draining for a blocked multi-GPU task; backfill
+        must not land on them.
+        """
         if gpu_count == 0:
             return []
         now = time.monotonic()
-        available = [g for g in self.gpus.values() if g.cooldown_until <= now]
+        available = [
+            g for g in self.gpus.values()
+            if g.cooldown_until <= now and g.index not in exclude
+        ]
         if gpu_count == 1:
             candidates = [gpu for gpu in available if gpu.has_free_slot]
             if not candidates:
@@ -1584,14 +1614,64 @@ class Dispatcher:
             return None
         return candidates[:gpu_count]
 
+    def _maybe_drain_for_task(self, task: dict, gpu_count: int, draining: set[int]) -> None:
+        """Anti-starvation: reserve GPUs for a multi-GPU task blocked too long.
+
+        Same-priority backfill normally wins over a multi-GPU task that cannot
+        fit, which can starve it forever under a steady stream of single-GPU
+        work. Once the task has been ready-but-blocked for multi_gpu_drain_sec,
+        the GPUs closest to idle are added to `draining` so this dispatch round
+        stops backfilling them and they drain to fully idle.
+        """
+        task_id = task.get("id", "?")
+        drain_after = self.config.get("multi_gpu_drain_sec", 0.0)
+        if gpu_count <= 1 or drain_after <= 0:
+            return
+        if gpu_count > len(self.gpus):
+            return   # can never fit; draining would deadlock the whole pool
+        now = time.monotonic()
+        blocked_since = self._blocked_since.setdefault(task_id, now)
+        if now - blocked_since < drain_after:
+            return
+
+        chosen = sorted(
+            (g for g in self.gpus.values() if g.index not in draining),
+            key=lambda g: (g.running_count, g.index),
+        )[:gpu_count]
+        draining.update(g.index for g in chosen)
+        if task_id not in self._drain_announced:
+            self._drain_announced.add(task_id)
+            self.log.warning(
+                "Task %s (%d GPUs) blocked for %s; draining GPU(s) %s for it "
+                "(backfill suspended there).",
+                task_id, gpu_count,
+                format_duration(now - blocked_since),
+                sorted(g.index for g in chosen),
+            )
+
+    def _prune_blocked_tracking(self) -> None:
+        """Drop anti-starvation state for tasks that left the queue."""
+        if not self._blocked_since and not self._drain_announced:
+            return
+        queued_ids = {t.get("id") for t in self._list_queue()}
+        for task_id in list(self._blocked_since):
+            if task_id not in queued_ids:
+                del self._blocked_since[task_id]
+        self._drain_announced &= queued_ids
+
     def _select_ready_task_and_gpus(self, done_ids: set) -> tuple[dict, list[GPU]] | None:
-        """Pick a ready task that fits, allowing backfill only within one priority."""
+        """Pick a ready task that fits, allowing backfill only within one priority.
+
+        Backfill skips GPUs that are draining for a starving multi-GPU task
+        (see _maybe_drain_for_task).
+        """
         while True:
             ready_tasks = self._highest_ready_priority_tasks(done_ids)
             if not ready_tasks:
                 return None
 
             failed_invalid = False
+            draining: set[int] = set()
             for task in ready_tasks:
                 gpu_count, failure = self._gpu_count_failure(task)
                 if failure:
@@ -1600,9 +1680,13 @@ class Dispatcher:
                     failed_invalid = True
                     continue
 
-                gpus = self._find_gpus_for_task(gpu_count)
+                gpus = self._find_gpus_for_task(gpu_count, exclude=draining)
                 if gpus is not None:
+                    self._blocked_since.pop(task["id"], None)
+                    self._drain_announced.discard(task["id"])
                     return task, gpus
+
+                self._maybe_drain_for_task(task, gpu_count, draining)
 
             if not failed_invalid:
                 return None
@@ -1628,6 +1712,7 @@ class Dispatcher:
                 break
             task, gpus = selection
             self._begin_launch(task, gpus)
+        self._prune_blocked_tracking()
 
     def _begin_launch(self, task: dict, gpus: list[GPU]) -> None:
         """Reserve slots for a task and queue it behind its GPUs' readiness gates."""

@@ -6,7 +6,7 @@ Usage
 -----
   gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N]
               [--gpus N | --cpu] [--timeout DUR] [--retries N] [--after ID]
-              [--follow]
+              [--array N|A-B] [--follow]
 
 Arguments
 ---------
@@ -24,6 +24,11 @@ Arguments
                   (seconds, or duration like 90s / 15m / 2h / 1h30m).
   --retries N     Auto-requeue the task up to N times if it exits nonzero
                   or times out (default: 0).
+  --array N|A-B   Enqueue a job array: N tasks (indices 0..N-1) or an inclusive
+                  index range A-B.  Each task gets GPU_SCHEDULER_ARRAY_INDEX
+                  and GPU_SCHEDULER_ARRAY_SIZE in its environment, and the
+                  literal token {i} in --env values is replaced by the index.
+                  Prints one task ID per line.  Not compatible with --follow.
   --follow        Stay attached after enqueueing: stream the task's log to
                   stdout until it finishes, then exit with the task's return
                   code (status lines go to stderr). Ctrl-C detaches without
@@ -66,7 +71,7 @@ import argparse
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ── Bootstrap ─────────────────────────────────────────────────────────────────
@@ -163,6 +168,31 @@ def follow_task(task_id: str) -> int:
         return 130
 
 
+ARRAY_MAX_TASKS = 10000
+
+
+def _parse_array_spec(spec: str) -> list[int]:
+    """'8' -> [0..7]; '2-5' -> [2, 3, 4, 5]."""
+    spec = spec.strip()
+    try:
+        if "-" in spec[1:]:
+            lo_s, _, hi_s = spec.partition("-")
+            lo, hi = int(lo_s), int(hi_s)
+            if lo < 0 or hi < lo:
+                raise ValueError
+            indices = list(range(lo, hi + 1))
+        else:
+            n = int(spec)
+            if n < 1:
+                raise ValueError
+            indices = list(range(n))
+    except ValueError:
+        die(f"--array must be a count like 8 or an index range like 2-5, got: {spec!r}")
+    if len(indices) > ARRAY_MAX_TASKS:
+        die(f"--array too large ({len(indices)} tasks; max {ARRAY_MAX_TASKS})")
+    return indices
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="gpu-enqueue",
@@ -191,6 +221,12 @@ def main() -> None:
                         help="Stay attached: stream the task's log until it finishes "
                              "and exit with the task's return code. Ctrl-C detaches "
                              "without stopping the task.")
+    parser.add_argument("--array", default=None, metavar="N|A-B",
+                        help="Enqueue a job array: N tasks (indices 0..N-1) or an "
+                             "inclusive index range A-B. Each task gets "
+                             "GPU_SCHEDULER_ARRAY_INDEX / GPU_SCHEDULER_ARRAY_SIZE in its "
+                             "environment, and the literal token {i} in --env values is "
+                             "replaced by the task's index. Prints one task ID per line.")
     parser.add_argument("--after", "-a", action="append", default=[],
                         metavar="TASK_ID",
                         help="Task ID(s) this task depends on (repeatable; comma-separated "
@@ -261,28 +297,59 @@ def main() -> None:
             except ValueError as exc:
                 die(str(exc))
     depends_on = list(dict.fromkeys(depends_on))
+    for dep in depends_on:
+        if (FAILED_DIR / f"{dep}.json").exists():
+            print(colour(
+                f"warning: dependency {dep} has already failed — this task will be "
+                f"cascade-failed unless you `gpu-scheduler retry {dep}` first",
+                YELLOW), file=sys.stderr)
 
-    task_id = make_task_id()
-    task = {
-        "id":           task_id,
-        "script":       str(script),
-        "workdir":      str(workdir),
-        "env":          env_dict,
-        "priority":     args.priority,
-        "enqueue_time": datetime.now(tz=timezone.utc).isoformat(),
-        "gpu_count":    gpu_count,
-    }
-    if args.cpu:
-        task["cpu"] = True
-    if depends_on:
-        task["depends_on"] = depends_on
-    if timeout_seconds is not None:
-        task["timeout"] = timeout_seconds
-    if args.retries > 0:
-        task["max_retries"] = args.retries
-    write_task(QUEUE_DIR, task)
+    array_indices: list[int | None] = [None]
+    if args.array is not None:
+        if args.follow:
+            die("--follow cannot be combined with --array")
+        array_indices = _parse_array_spec(args.array)
 
-    print(task_id, flush=True)
+    # Strictly increasing enqueue_time per array element keeps FIFO order
+    # aligned with array index.
+    base_time = datetime.now(tz=timezone.utc)
+    task_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for seq, index in enumerate(array_indices):
+        task_id = make_task_id()
+        while task_id in seen_ids or (QUEUE_DIR / f"{task_id}.json").exists():
+            task_id = make_task_id()
+        seen_ids.add(task_id)
+
+        env = dict(env_dict)
+        if index is not None:
+            env = {k: v.replace("{i}", str(index)) for k, v in env.items()}
+            env["GPU_SCHEDULER_ARRAY_INDEX"] = str(index)
+            env["GPU_SCHEDULER_ARRAY_SIZE"] = str(len(array_indices))
+
+        task = {
+            "id":           task_id,
+            "script":       str(script),
+            "workdir":      str(workdir),
+            "env":          env,
+            "priority":     args.priority,
+            "enqueue_time": (base_time + timedelta(microseconds=seq)).isoformat(),
+            "gpu_count":    gpu_count,
+        }
+        if index is not None:
+            task["array_index"] = index
+        if args.cpu:
+            task["cpu"] = True
+        if depends_on:
+            task["depends_on"] = depends_on
+        if timeout_seconds is not None:
+            task["timeout"] = timeout_seconds
+        if args.retries > 0:
+            task["max_retries"] = args.retries
+        write_task(QUEUE_DIR, task)
+        task_ids.append(task_id)
+        print(task_id, flush=True)
+    task_id = task_ids[0]
 
     # Poke the dispatcher so the task dispatches immediately instead of on
     # the next poll tick.

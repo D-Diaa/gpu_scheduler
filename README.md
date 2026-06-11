@@ -19,8 +19,14 @@ dependencies, and safe recovery across dispatcher restarts.
   GPU slot.
 - Per-task working directory, environment variables, and stdout/stderr logs.
 - Dependency support with `gpu-enqueue --after`.
+- Job arrays (`gpu-enqueue --array N`) for parameter sweeps: one command fans
+  out into indexed tasks with `GPU_SCHEDULER_ARRAY_INDEX` set.
 - Per-task wall-clock timeouts (`--timeout`) that kill a task if it runs too long.
 - Per-task auto-retry (`--retries N`) that requeues on nonzero exit or timeout.
+- Anti-starvation draining: a multi-GPU task blocked too long reserves GPUs and
+  suspends same-priority backfill on them until it can launch
+  (`multi_gpu_drain_sec`).
+- History garbage collection (`gpu-scheduler gc`) for old task records and logs.
 - Queue pause/resume to stop dispatching without affecting running tasks.
 - Idle GPU warmup using a PyTorch matmul loop (can be disabled with `--no-warmup`).
 - Optional VRAM readiness checks before dispatching the first task to an idle GPU.
@@ -137,6 +143,7 @@ gpu-scheduler init --gpus 0,1 --warmup-gb 10 --poll 0.5
 gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 gpu-scheduler init --gpus 0,1 --no-warmup
+gpu-scheduler init --gpus 0,1 --drain-after 5m     # multi-GPU anti-starvation ('off' disables)
 
 gpu-scheduler start
 gpu-scheduler start --foreground
@@ -160,6 +167,8 @@ gpu-scheduler kill <queued_or_running_task_id>
 gpu-scheduler priority <queued_task_id> -5
 gpu-scheduler kill-gpu 2
 gpu-scheduler add-gpu 3
+gpu-scheduler gc                      # prune done/failed history older than 30 days
+gpu-scheduler gc --days 7 --dry-run   # preview what a 7-day prune would remove
 gpu-scheduler nuke
 gpu-scheduler nuke --yes
 ```
@@ -187,6 +196,12 @@ and dependencies preserved.
 unaffected. `resume` restarts dispatch. Both commands are also available as the
 `P` key in `gpu-status --watch`.
 
+`gc` prunes `done/` and `failed/` records older than `--days` (default 30),
+along with their task logs and exit-code sidecars, orphaned logs whose task
+record is gone, and stale temp files from crashed writers. Records that are
+still dependency targets of queued tasks are never pruned (removing them would
+cascade-fail the dependents). `--dry-run` reports without deleting.
+
 `nuke` is the emergency path: stop the dispatcher, kill running tasks, move them
 to `failed/`, and clear the pending queue.
 
@@ -206,6 +221,8 @@ gpu-enqueue ./eval.sh --after <task_id>
 gpu-enqueue ./long_train.sh --timeout 2h
 gpu-enqueue ./flaky.sh --retries 3
 gpu-enqueue ./long_train.sh --timeout 1h30m --retries 2
+gpu-enqueue ./sweep.sh --array 8 --env CONFIG=configs/run_{i}.yaml
+gpu-enqueue ./sweep.sh --array 2-5      # indices 2,3,4,5
 ```
 
 Lower priority numbers run first. Within the same priority, tasks run FIFO by
@@ -213,7 +230,16 @@ Lower priority numbers run first. Within the same priority, tasks run FIFO by
 waits for `N` fully idle managed GPUs, reserves every slot on those GPUs, and
 runs with a comma-separated `CUDA_VISIBLE_DEVICES` value. If an earlier task at
 the same priority cannot fit yet, later same-priority tasks may backfill; lower
-priority tasks do not jump it.
+priority tasks do not jump it. Once a blocked multi-GPU task has waited
+`multi_gpu_drain_sec` (default 10 minutes), the GPUs it needs stop accepting
+backfill and drain to idle so the task can launch.
+
+`--array N` enqueues a job array: `N` independent tasks with indices `0..N-1`
+(or `--array A-B` for an inclusive range). Each task carries the same script,
+priority, GPU count, timeout, retries, and dependencies; its environment gets
+`GPU_SCHEDULER_ARRAY_INDEX` and `GPU_SCHEDULER_ARRAY_SIZE`, and the literal
+token `{i}` in `--env` values is replaced by the task's index. One task ID is
+printed per line, and array siblings dispatch in index order.
 
 `--cpu` runs the task through the same dispatcher queue without reserving a GPU
 or GPU slot. CPU tasks still honor priority, FIFO order, dependencies, retries,
@@ -313,7 +339,8 @@ The config lives at `~/.gpu-scheduler/config.json`:
   "poll_interval": 1.0,
   "tasks_per_gpu": 1,
   "gpu_ready_free_frac": 0.9,
-  "gpu_ready_timeout": 30.0
+  "gpu_ready_timeout": 30.0,
+  "multi_gpu_drain_sec": 600.0
 }
 ```
 
@@ -328,6 +355,7 @@ Fields:
 | `tasks_per_gpu` | Number of concurrent task slots per GPU |
 | `gpu_ready_free_frac` | Required free VRAM fraction before first task on an idle GPU; `0` disables |
 | `gpu_ready_timeout` | Max seconds to wait for free VRAM before deferring dispatch |
+| `multi_gpu_drain_sec` | Seconds a blocked multi-GPU task waits before GPUs are drained for it; `0` disables anti-starvation draining |
 
 `gpu-scheduler add-gpu`, `gpu-scheduler kill-gpu`, and `SIGHUP` reload the live
 dispatcher configuration. Increasing `tasks_per_gpu` takes effect immediately;

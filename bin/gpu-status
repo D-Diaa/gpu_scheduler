@@ -74,7 +74,7 @@ def _age(iso: str) -> str:
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        secs = int((datetime.now(tz=timezone.utc) - dt).total_seconds())
+        secs = max(0, int((datetime.now(tz=timezone.utc) - dt).total_seconds()))
         if secs < 60:
             return f"{secs}s ago"
         if secs < 3600:
@@ -92,7 +92,10 @@ def _short_id(task_id: str) -> str:
 
 
 def _task_name(task: dict) -> str:
-    return Path(task.get("script", "?")).name
+    name = Path(task.get("script", "?")).name
+    if "array_index" in task:
+        name += f"[{task['array_index']}]"
+    return name
 
 
 def _clean(tasks: list[dict]) -> list[dict]:

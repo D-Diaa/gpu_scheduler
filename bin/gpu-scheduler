@@ -53,6 +53,10 @@ Commands
       Usage statistics from done/failed history: success rate, GPU-hours,
       queue-wait/runtime distributions, per-GPU and per-script breakdowns.
 
+  gc  [--days N] [--dry-run]
+      Prune done/failed records older than N days (default 30) plus their
+      logs, orphaned logs, and stale temp files.
+
   wait  TASK_ID [TASK_ID ...] [--timeout DUR]
       Block until the given tasks finish. Exit 0 only if all succeeded,
       1 if any failed, 124 on timeout.
@@ -78,11 +82,11 @@ sys.path.insert(0, str(_LIB))
 
 from common import (
     SCHEDULER_HOME, QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
-    LIB_DIR, CONFIG_FILE, PID_FILE, DISPATCHER_LOG, ALL_DIRS,
+    EXIT_CODES_DIR, LIB_DIR, CONFIG_FILE, PID_FILE, DISPATCHER_LOG, ALL_DIRS,
     DEFAULT_CONFIG, DISPATCHER_STOP_TIMEOUT, load_config, save_config, validate_config,
     is_dispatcher_running, read_dispatcher_pid,
     list_tasks, sorted_queue, write_task, read_task,
-    resolve_task_id_prefix, task_to_queue_record,
+    resolve_task_id_prefix, task_to_queue_record, task_ids_in_all_state_dirs,
     parse_duration, format_duration,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
     kill_task_direct, kill_process_tree, is_cpu_task,
@@ -158,6 +162,13 @@ def cmd_init(args) -> None:
         cfg["gpu_ready_free_frac"] = float(args.ready_free_frac)
     if args.ready_timeout is not None:
         cfg["gpu_ready_timeout"] = float(args.ready_timeout)
+    if args.drain_after is not None:
+        try:
+            cfg["multi_gpu_drain_sec"] = (
+                0.0 if args.drain_after in ("0", "off") else parse_duration(args.drain_after)
+            )
+        except ValueError as exc:
+            die(str(exc))
 
     try:
         save_config(cfg)
@@ -170,6 +181,8 @@ def cmd_init(args) -> None:
     print(f"  tasks_per_gpu: {cfg['tasks_per_gpu']}")
     print(f"  ready_free:    {cfg['gpu_ready_free_frac']:.2f}")
     print(f"  ready_timeout: {cfg['gpu_ready_timeout']}s")
+    drain = cfg.get("multi_gpu_drain_sec", 0)
+    print(f"  drain_after:   {format_duration(drain) if drain else 'off'} (multi-GPU anti-starvation)")
     print()
     print(f"  Run:  {colour('gpu-scheduler start', BOLD)}")
 
@@ -352,7 +365,7 @@ def cmd_status(args) -> None:
 
     if n_failed:
         print()
-        failed = list_tasks(FAILED_DIR)
+        failed = sorted(list_tasks(FAILED_DIR), key=lambda t: t.get("end_time", ""))
         print(colour("  Failed tasks:", BOLD))
         for t in failed[-5:]:  # show last 5
             rc = t.get("returncode", "-")
@@ -372,11 +385,11 @@ def _stream_file(path: Path) -> None:
     sys.stdout.buffer.flush()
 
 
-def _tail_lines(path: Path, n: int) -> list[str]:
-    """Last n lines of a file, reading only its tail."""
+def _tail_lines(path: Path, n: int) -> tuple[list[str], int]:
+    """Last n lines of a file (reading only its tail) and the offset they end at."""
     with open(path, "rb") as fh:
         fh.seek(0, os.SEEK_END)
-        size = fh.tell()
+        end = size = fh.tell()
         block = 1 << 16
         data = b""
         while size > 0 and data.count(b"\n") <= n:
@@ -386,14 +399,21 @@ def _tail_lines(path: Path, n: int) -> list[str]:
             data = fh.read(step) + data
             if size == 0:
                 break
-    return data.decode("utf-8", errors="replace").splitlines()[-n:]
+    return data.decode("utf-8", errors="replace").splitlines()[-n:], end
 
 
-def _follow_file(path: Path) -> None:
-    """tail -f: print appended data until interrupted."""
+def _follow_file(path: Path, offset: int | None = None) -> None:
+    """tail -f: print appended data until interrupted.
+
+    `offset` is where to start reading; pass the offset returned by
+    _tail_lines so nothing appended between the two calls is skipped.
+    """
     import time
     with open(path, "rb") as fh:
-        fh.seek(0, os.SEEK_END)
+        if offset is None:
+            fh.seek(0, os.SEEK_END)
+        else:
+            fh.seek(min(offset, os.fstat(fh.fileno()).st_size))
         try:
             while True:
                 chunk = fh.read()
@@ -419,8 +439,9 @@ def cmd_logs(args) -> None:
                 die("Ambiguous task/log prefix: " + ", ".join(sorted(m.stem for m in matches)))
             log = matches[0]
         if args.follow:
-            print("\n".join(_tail_lines(log, getattr(args, "n", 100))))
-            _follow_file(log)
+            lines, offset = _tail_lines(log, getattr(args, "n", 100))
+            print("\n".join(lines), flush=True)
+            _follow_file(log, offset)
         else:
             _stream_file(log)
     else:
@@ -428,9 +449,10 @@ def cmd_logs(args) -> None:
         if not DISPATCHER_LOG.exists():
             die(f"No dispatcher log at {DISPATCHER_LOG}")
         n = getattr(args, "n", 100)
-        print("\n".join(_tail_lines(DISPATCHER_LOG, n)))
+        lines, offset = _tail_lines(DISPATCHER_LOG, n)
+        print("\n".join(lines), flush=True)
         if args.follow:
-            _follow_file(DISPATCHER_LOG)
+            _follow_file(DISPATCHER_LOG, offset)
 
 
 # ── pause / resume ────────────────────────────────────────────────────────────
@@ -914,6 +936,85 @@ def cmd_stats(args) -> None:
     print()
 
 
+# ── gc ────────────────────────────────────────────────────────────────────────
+
+def cmd_gc(args) -> None:
+    """Prune finished task history, logs, and stale temp files."""
+    if args.days < 0:
+        die("--days must be >= 0")
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(days=args.days)
+    cutoff_ts = cutoff.timestamp()
+
+    # Done-task records may be live dependency targets for queued tasks;
+    # pruning one would cascade-fail its dependents as "dependency missing".
+    protected: set[str] = set()
+    for task in list_tasks(QUEUE_DIR):
+        protected.update(task.get("depends_on") or [])
+
+    doomed: list[Path] = []
+    n_records = n_orphan_logs = n_stale = 0
+
+    for state_dir in (DONE_DIR, FAILED_DIR):
+        for task in list_tasks(state_dir):
+            if task["id"] in protected:
+                continue
+            end = _parse_iso(task.get("end_time"))
+            if end is None or end >= cutoff:
+                continue
+            doomed.append(task["_path"])
+            n_records += 1
+            for extra in (LOGS_DIR / f"{task['id']}.log",
+                          EXIT_CODES_DIR / f"{task['id']}.rc"):
+                if extra.exists():
+                    doomed.append(extra)
+
+    # Task logs and exit codes whose task JSON is gone from every state dir.
+    live_ids = task_ids_in_all_state_dirs()
+    for log in list(LOGS_DIR.glob("*.log")) + list(EXIT_CODES_DIR.glob("*.rc")):
+        if log.stem in live_ids or log.stem.startswith("warmup"):
+            continue
+        try:
+            if log.stat().st_mtime < cutoff_ts:
+                doomed.append(log)
+                n_orphan_logs += 1
+        except OSError:
+            continue
+
+    # Leftover atomic-write temp files from crashed writers (older than a day).
+    tmp_cutoff = time.time() - 86400
+    for directory in ALL_DIRS:
+        for tmp in directory.glob(".*.tmp"):
+            try:
+                if tmp.stat().st_mtime < tmp_cutoff:
+                    doomed.append(tmp)
+                    n_stale += 1
+            except OSError:
+                continue
+
+    freed = 0
+    for path in doomed:
+        try:
+            freed += path.stat().st_size
+        except OSError:
+            pass
+
+    if not doomed:
+        print(colour("·", GREY), f"Nothing to clean (history younger than {args.days:g} days).")
+        return
+
+    if not args.dry_run:
+        for path in doomed:
+            path.unlink(missing_ok=True)
+
+    verb = "Would remove" if args.dry_run else "Removed"
+    mb = freed / (1024 * 1024)
+    print(colour("✓", GREEN),
+          f"{verb} {n_records} finished task record{'s' if n_records != 1 else ''} "
+          f"(older than {args.days:g} days), {n_orphan_logs} orphaned log/exit-code "
+          f"file{'s' if n_orphan_logs != 1 else ''}, {n_stale} stale temp "
+          f"file{'s' if n_stale != 1 else ''} — {mb:.1f} MiB{' (dry run)' if args.dry_run else ' freed'}.")
+
+
 # ── wait ──────────────────────────────────────────────────────────────────────
 
 def cmd_wait(args) -> None:
@@ -989,6 +1090,10 @@ def main() -> None:
                         help=f"Required free VRAM fraction before first task on an idle GPU (default: {DEFAULT_CONFIG['gpu_ready_free_frac']}).")
     p_init.add_argument("--ready-timeout", type=float, default=None,
                         help=f"Seconds to wait for idle GPU memory to release (default: {DEFAULT_CONFIG['gpu_ready_timeout']}).")
+    p_init.add_argument("--drain-after", default=None, metavar="DUR",
+                        help="How long a blocked multi-GPU task waits before GPUs are "
+                             "drained for it (e.g. 10m, 600; 'off' disables; "
+                             f"default: {DEFAULT_CONFIG['multi_gpu_drain_sec']:.0f}s).")
 
     # start
     p_start = sub.add_parser("start", help="Start the dispatcher daemon.")
@@ -1074,6 +1179,16 @@ def main() -> None:
     p_stats.add_argument("--json", action="store_true",
                          help="Emit machine-readable JSON.")
 
+    # gc
+    p_gc = sub.add_parser(
+        "gc",
+        help="Prune old done/failed task records, their logs, and stale temp files.",
+    )
+    p_gc.add_argument("--days", type=float, default=30.0, metavar="N",
+                      help="Remove finished tasks older than N days (default: 30).")
+    p_gc.add_argument("--dry-run", "-n", action="store_true",
+                      help="Report what would be removed without deleting anything.")
+
     # wait
     p_wait = sub.add_parser(
         "wait",
@@ -1113,6 +1228,7 @@ def main() -> None:
         "kill-gpu":    cmd_kill_gpu,
         "add-gpu":     cmd_add_gpu,
         "stats":       cmd_stats,
+        "gc":          cmd_gc,
         "wait":        cmd_wait,
         "nuke":        cmd_nuke,
     }

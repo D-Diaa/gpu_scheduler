@@ -151,6 +151,13 @@ def main() -> None:
             time.sleep(1)
 
             d = int(d * 0.90)
+            if d < 1024:
+                # Below this the matmul is so cheap the loop degenerates into a
+                # busy-spin that warms nothing; park until the dispatcher kills us.
+                print(f"[warmup] Matrices too small to be useful (d={d}) – "
+                      "sleeping until task arrives", flush=True)
+                _sleep_forever()
+                return
             result = _try_alloc(d, device)
             if result is None:
                 print(f"[warmup] Cannot reallocate at d={d} – sleeping until task arrives",

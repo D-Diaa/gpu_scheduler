@@ -61,6 +61,11 @@ DEFAULT_CONFIG = {
     # Seconds between nvidia-smi samples used to record per-task GPU telemetry
     # (peak memory / average utilization) into done/failed task JSON. 0 disables.
     "metrics_interval":    10.0,
+    # Anti-starvation: once a ready multi-GPU task has been blocked this many
+    # seconds, the GPUs it needs stop accepting same-priority backfill and
+    # drain to idle so the task can launch. 0 disables draining (a multi-GPU
+    # task can then starve indefinitely behind a stream of single-GPU tasks).
+    "multi_gpu_drain_sec": 600.0,
 }
 
 DISPATCHER_STOP_TIMEOUT = 60.0
@@ -154,6 +159,7 @@ def validate_config(cfg: dict) -> dict:
         ready_frac = float(cfg.get("gpu_ready_free_frac", DEFAULT_CONFIG["gpu_ready_free_frac"]))
         ready_timeout = float(cfg.get("gpu_ready_timeout", DEFAULT_CONFIG["gpu_ready_timeout"]))
         metrics_interval = float(cfg.get("metrics_interval", DEFAULT_CONFIG["metrics_interval"]))
+        drain_sec = float(cfg.get("multi_gpu_drain_sec", DEFAULT_CONFIG["multi_gpu_drain_sec"]))
     except (TypeError, ValueError):
         raise ValueError("numeric config values must be valid numbers")
 
@@ -169,6 +175,8 @@ def validate_config(cfg: dict) -> dict:
         raise ValueError("gpu_ready_timeout must be >= 0")
     if metrics_interval < 0:
         raise ValueError("metrics_interval must be >= 0")
+    if drain_sec < 0:
+        raise ValueError("multi_gpu_drain_sec must be >= 0")
 
     normalized = dict(cfg)
     normalized["gpu_indices"] = gpu_indices
@@ -179,6 +187,7 @@ def validate_config(cfg: dict) -> dict:
     normalized["gpu_ready_free_frac"] = ready_frac
     normalized["gpu_ready_timeout"] = ready_timeout
     normalized["metrics_interval"] = metrics_interval
+    normalized["multi_gpu_drain_sec"] = drain_sec
     return normalized
 
 def save_config(cfg: dict) -> None:
@@ -290,8 +299,15 @@ class TaskDirCache:
         return tasks
 
 def sorted_queue(tasks: list[dict]) -> list[dict]:
-    """Sort tasks FIFO within each priority bucket (lower priority int = runs first)."""
-    return sorted(tasks, key=lambda t: (t.get("priority", 0), t.get("enqueue_time", "")))
+    """Sort tasks FIFO within each priority bucket (lower priority int = runs first).
+
+    Task ID is the final tie-break so ordering stays deterministic when two
+    tasks share an enqueue timestamp (e.g. array siblings).
+    """
+    return sorted(
+        tasks,
+        key=lambda t: (t.get("priority", 0), t.get("enqueue_time", ""), t.get("id", "")),
+    )
 
 def is_cpu_task(task: dict) -> bool:
     """Return True for tasks explicitly queued to run without a GPU allocation."""

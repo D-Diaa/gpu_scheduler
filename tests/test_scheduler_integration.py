@@ -71,7 +71,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
     def write_config(self, *, tasks_per_gpu=1, ready_free_frac=0.0, ready_timeout=0.2,
                      gpu_indices=None, poll_interval=0.05, warmup_enabled=True,
-                     metrics_interval=0.0):
+                     metrics_interval=0.0, multi_gpu_drain_sec=None):
         cfg = {
             "gpu_indices": [0] if gpu_indices is None else gpu_indices,
             "warmup_gb": 0.0,
@@ -82,6 +82,8 @@ class SchedulerIntegrationTests(unittest.TestCase):
             "gpu_ready_timeout": ready_timeout,
             "metrics_interval": metrics_interval,
         }
+        if multi_gpu_drain_sec is not None:
+            cfg["multi_gpu_drain_sec"] = multi_gpu_drain_sec
         (self.sched / "config.json").write_text(json.dumps(cfg) + "\n")
 
     def write_script(self, name: str, body: str) -> Path:
@@ -924,6 +926,154 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertIn("follow-bad-ran", failed.stdout)
         self.assertIn("FAILED (rc=7)", failed.stderr)
         self.stop_dispatcher(d)
+
+
+    def test_multi_gpu_drain_unblocks_starving_task(self):
+        self.write_config(tasks_per_gpu=1, gpu_indices=[0, 1], multi_gpu_drain_sec=0.4)
+        blocker_a = self.write_script("drain_a.sh", "printf start > a.started\nsleep 1.2\n")
+        blocker_b = self.write_script("drain_b.sh", "printf start > b.started\nsleep 1.2\n")
+        multi = self.write_script("drain_multi.sh", "printf start > multi.started\nsleep 0.2\n")
+        fill_c = self.write_script("drain_c.sh", "printf start > c.started\n")
+        fill_d = self.write_script("drain_d.sh", "printf start > d.started\n")
+
+        d = self.start_dispatcher()
+        a_id = self.run_cli("gpu-enqueue", blocker_a).stdout.strip()
+        b_id = self.run_cli("gpu-enqueue", blocker_b).stdout.strip()
+        self.wait_for(
+            lambda: (self.work / "a.started").exists() and (self.work / "b.started").exists()
+        )
+
+        multi_id = self.run_cli("gpu-enqueue", multi, "--gpus", "2").stdout.strip()
+        c_id = self.run_cli("gpu-enqueue", fill_c).stdout.strip()
+        d_id = self.run_cli("gpu-enqueue", fill_d).stdout.strip()
+
+        # The blockers run 1.2 s while the drain threshold is 0.4 s, so by the
+        # time slots free up, backfill must be suspended and the 2-GPU task
+        # must launch before the later same-priority single-GPU tasks.
+        self.wait_for(lambda: (self.work / "multi.started").exists(), timeout=6)
+        self.assertFalse((self.work / "c.started").exists())
+        self.assertFalse((self.work / "d.started").exists())
+
+        for task_id in (a_id, b_id, multi_id, c_id, d_id):
+            self.wait_for(
+                lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(),
+                timeout=6,
+            )
+        self.stop_dispatcher(d)
+
+    def test_enqueue_array_creates_indexed_tasks_in_fifo_order(self):
+        self.write_config(gpu_indices=[0])
+        script = self.write_script(
+            "array.sh",
+            'echo "idx=$GPU_SCHEDULER_ARRAY_INDEX/$GPU_SCHEDULER_ARRAY_SIZE cfg=$CFG" >> array.out\n',
+        )
+
+        out = self.run_cli("gpu-enqueue", script, "--array", "3", "--env", "CFG=cfg_{i}.yaml")
+        ids = out.stdout.split()
+        self.assertEqual(len(ids), 3)
+        for i, task_id in enumerate(ids):
+            task = self.task_json("queue", task_id)
+            self.assertEqual(task["array_index"], i)
+            self.assertEqual(task["env"]["CFG"], f"cfg_{i}.yaml")
+            self.assertEqual(task["env"]["GPU_SCHEDULER_ARRAY_INDEX"], str(i))
+            self.assertEqual(task["env"]["GPU_SCHEDULER_ARRAY_SIZE"], "3")
+        times = [self.task_json("queue", task_id)["enqueue_time"] for task_id in ids]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(len(set(times)), 3)
+
+        range_ids = self.run_cli("gpu-enqueue", script, "--array", "2-4").stdout.split()
+        self.assertEqual(
+            [self.task_json("queue", t)["array_index"] for t in range_ids], [2, 3, 4]
+        )
+
+        bad = self.run_cli("gpu-enqueue", script, "--array", "x", check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        zero = self.run_cli("gpu-enqueue", script, "--array", "0", check=False)
+        self.assertNotEqual(zero.returncode, 0)
+        followed = self.run_cli("gpu-enqueue", script, "--array", "2", "--follow", check=False)
+        self.assertNotEqual(followed.returncode, 0)
+        self.assertIn("--follow cannot be combined", followed.stderr)
+
+        for stale in range_ids:
+            self.run_cli("gpu-delete", stale)
+
+        d = self.start_dispatcher()
+        for task_id in ids:
+            self.wait_for(
+                lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(),
+                timeout=6,
+            )
+        lines = (self.work / "array.out").read_text().splitlines()
+        self.assertEqual(lines, [f"idx={i}/3 cfg=cfg_{i}.yaml" for i in range(3)])
+        self.stop_dispatcher(d)
+
+    def test_gc_prunes_old_history_but_protects_dependencies(self):
+        self.write_config()
+        old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+        fresh = datetime.now(timezone.utc).isoformat()
+
+        def put(state: str, task_id: str, end_time: str) -> None:
+            (self.sched / state / f"{task_id}.json").write_text(json.dumps({
+                "id": task_id, "script": "/x.sh", "end_time": end_time, "returncode": 0,
+            }))
+            (self.sched / "logs" / f"{task_id}.log").write_text("log\n")
+
+        put("done", "20200101_000000_olddep", old)
+        put("done", "20200101_000000_oldfre", old)
+        put("done", "20200101_000000_recent", fresh)
+        put("failed", "20200101_000000_oldbad", old)
+
+        # A queued task depending on olddep must protect it from gc.
+        (self.sched / "queue" / "20200101_000000_waiter.json").write_text(json.dumps({
+            "id": "20200101_000000_waiter", "script": "/x.sh", "workdir": "/",
+            "env": {}, "priority": 0, "enqueue_time": fresh, "gpu_count": 1,
+            "depends_on": ["20200101_000000_olddep"],
+        }))
+
+        orphan = self.sched / "logs" / "20200101_000000_orphan.log"
+        orphan.write_text("orphan\n")
+        old_ts = time.time() - 40 * 86400
+        os.utime(orphan, (old_ts, old_ts))
+
+        dry = self.run_cli("gpu-scheduler", "gc", "--days", "30", "--dry-run")
+        self.assertIn("Would remove", dry.stdout)
+        self.assertTrue((self.sched / "failed" / "20200101_000000_oldbad.json").exists())
+
+        self.run_cli("gpu-scheduler", "gc", "--days", "30")
+        self.assertFalse((self.sched / "done" / "20200101_000000_oldfre.json").exists())
+        self.assertFalse((self.sched / "logs" / "20200101_000000_oldfre.log").exists())
+        self.assertFalse((self.sched / "failed" / "20200101_000000_oldbad.json").exists())
+        self.assertFalse(orphan.exists())
+        self.assertTrue((self.sched / "done" / "20200101_000000_olddep.json").exists())
+        self.assertTrue((self.sched / "logs" / "20200101_000000_olddep.log").exists())
+        self.assertTrue((self.sched / "done" / "20200101_000000_recent.json").exists())
+        self.assertTrue((self.sched / "logs" / "20200101_000000_recent.log").exists())
+
+    def test_status_shows_most_recent_failures(self):
+        self.write_config()
+        now = datetime.now(timezone.utc)
+        for i in range(7):
+            end = (now - timedelta(minutes=7 - i)).isoformat()
+            (self.sched / "failed" / f"20200101_00000{i}_aaaaa{i}.json").write_text(json.dumps({
+                "id": f"20200101_00000{i}_aaaaa{i}", "script": f"/job{i}.sh",
+                "end_time": end, "returncode": 1,
+            }))
+        out = self.run_cli("gpu-scheduler", "status").stdout
+        self.assertNotIn("job0.sh", out)
+        self.assertNotIn("job1.sh", out)
+        for i in range(2, 7):
+            self.assertIn(f"job{i}.sh", out)
+
+    def test_enqueue_warns_when_dependency_already_failed(self):
+        self.write_config()
+        script = self.write_script("dep_warn.sh", "true\n")
+        failed_id = "20200101_000000_deadfa"
+        (self.sched / "failed" / f"{failed_id}.json").write_text(json.dumps({
+            "id": failed_id, "script": "/x.sh",
+            "end_time": datetime.now(timezone.utc).isoformat(), "returncode": 1,
+        }))
+        out = self.run_cli("gpu-enqueue", script, "--after", failed_id)
+        self.assertIn("already failed", out.stderr)
 
 
 if __name__ == "__main__":

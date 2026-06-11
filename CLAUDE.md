@@ -57,7 +57,9 @@ an AI agent.  Read this before issuing any commands.
   "poll_interval":      1.0,        // seconds between dispatcher loop ticks
   "tasks_per_gpu":      1,          // max concurrent tasks per GPU (slots per GPU)
   "gpu_ready_free_frac": 0.90,      // required free VRAM before first task on an idle GPU
-  "gpu_ready_timeout":  30.0        // max seconds to wait for warmup memory to release
+  "gpu_ready_timeout":  30.0,       // max seconds to wait for warmup memory to release
+  "metrics_interval":   10.0,       // seconds between nvidia-smi telemetry samples; 0 disables
+  "multi_gpu_drain_sec": 600.0      // blocked multi-GPU task waits this long before GPUs drain for it; 0 disables
 }
 ```
 
@@ -81,13 +83,16 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
   "gpu_count":    2,
   "timeout":      3600.0,
   "max_retries":  3,
-  "attempt":      1
+  "attempt":      1,
+  "array_index":  4
 }
 ```
 
 `timeout` is seconds; omit or `null` for no limit. `max_retries` is the maximum
 number of automatic requeue attempts; `attempt` is incremented on each retry and
-preserved across retries.
+preserved across retries. `array_index` is present only on tasks enqueued via
+`gpu-enqueue --array`; the index is also in the task's `env` as
+`GPU_SCHEDULER_ARRAY_INDEX` (with `GPU_SCHEDULER_ARRAY_SIZE`).
 
 ### Additional fields added when task starts (running/)
 ```json
@@ -141,6 +146,9 @@ gpu-scheduler init --gpus 0,1 --no-warmup
 
 # Tune the idle-GPU readiness check
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
+
+# Tune multi-GPU anti-starvation draining (duration or 'off')
+gpu-scheduler init --gpus 0,1 --drain-after 5m
 
 # Start daemon (background)
 gpu-scheduler start
@@ -210,6 +218,12 @@ gpu-enqueue flaky.sh --retries 3
 
 # Combine timeout and retries
 gpu-enqueue long_train.sh --timeout 1h30m --retries 2
+
+# Job array: 8 tasks with indices 0..7; {i} in --env values becomes the index
+gpu-enqueue sweep.sh --array 8 --env CONFIG=configs/run_{i}.yaml
+
+# Job array over an inclusive index range (2,3,4,5)
+gpu-enqueue sweep.sh --array 2-5
 ```
 
 `--after` accepts full IDs or unique prefixes. Dependencies are stored as full
@@ -220,6 +234,16 @@ dependency fails or is deleted, queued dependents are cascade-failed.
 multi-GPU task runs only when `N` managed GPUs are fully idle and then occupies
 all slots on those GPUs. If the earliest ready task at a priority cannot fit,
 later tasks at the same priority may backfill; lower-priority tasks cannot.
+Anti-starvation: once a ready multi-GPU task has been blocked for
+`multi_gpu_drain_sec` (default 600 s), the GPUs closest to idle stop accepting
+backfill and drain so it can launch.
+
+`--array N` enqueues N independent tasks (indices 0..N-1; `--array A-B` is an
+inclusive range). Each subtask shares the script, priority, GPU count, timeout,
+retries, and dependencies; gets `GPU_SCHEDULER_ARRAY_INDEX` /
+`GPU_SCHEDULER_ARRAY_SIZE` in its env; and the literal token `{i}` in `--env`
+values is replaced by its index. One task ID is printed per line, FIFO order
+matches index order, and `--follow` is not allowed with `--array`.
 
 `--cpu` stores `cpu=true` and `gpu_count=0`. CPU tasks run without stopping
 warmup, choosing a GPU, or reserving slots. They still honor priority/FIFO,
@@ -297,6 +321,20 @@ CLI kills the process and moves the file directly.
 # Start managing GPU 3 (sends SIGHUP if dispatcher is running)
 gpu-scheduler add-gpu 3
 ```
+
+### Garbage-collecting old history
+
+```bash
+# Remove done/failed records older than 30 days plus their logs,
+# orphaned logs, and stale temp files
+gpu-scheduler gc
+
+# Custom window / preview only
+gpu-scheduler gc --days 7
+gpu-scheduler gc --days 7 --dry-run
+```
+
+Records that are dependency targets of queued tasks are never pruned.
 
 ### Nuke (emergency stop)
 
@@ -403,7 +441,7 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
 |---|---|
 | `SIGTERM` | Graceful shutdown (stops warmup processes, exits loop; running tasks continue) |
 | `SIGINT` | Same as SIGTERM |
-| `SIGHUP` | Wake immediately; reload config if `config.json` changed on disk — reloads `poll_interval`, `warmup_gb`, `warmup_enabled`, `tasks_per_gpu`, and `gpu_indices` (adds/removes GPUs live; removed GPUs have their running tasks killed and re-enqueued; increasing `tasks_per_gpu` takes effect immediately, decreasing drains in place) |
+| `SIGHUP` | Wake immediately; reload config if `config.json` changed on disk — reloads `poll_interval`, `warmup_gb`, `warmup_enabled`, `tasks_per_gpu`, `metrics_interval`, `multi_gpu_drain_sec`, and `gpu_indices` (adds/removes GPUs live; removed GPUs have their running tasks killed and re-enqueued; increasing `tasks_per_gpu` takes effect immediately, decreasing drains in place) |
 
 Only one dispatcher can run at a time. A lock file prevents concurrent starts,
 and startup reattaches live tasks from `running/` before dispatching more work
