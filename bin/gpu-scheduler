@@ -49,6 +49,14 @@ Commands
   add-gpu  GPU_INDEX
       Add a GPU to the managed list.
 
+  stats  [--days N] [--json]
+      Usage statistics from done/failed history: success rate, GPU-hours,
+      queue-wait/runtime distributions, per-GPU and per-script breakdowns.
+
+  wait  TASK_ID [TASK_ID ...] [--timeout DUR]
+      Block until the given tasks finish. Exit 0 only if all succeeded,
+      1 if any failed, 124 on timeout.
+
   nuke  [--yes]
       Kill all running tasks, clear the queue, and stop the dispatcher.
 """
@@ -56,9 +64,12 @@ Commands
 import argparse
 import os
 import signal
+import statistics
 import subprocess
 import sys
-from datetime import datetime, timezone
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ── Bootstrap: find the library ───────────────────────────────────────────────
@@ -70,7 +81,9 @@ from common import (
     LIB_DIR, CONFIG_FILE, PID_FILE, DISPATCHER_LOG, ALL_DIRS,
     DEFAULT_CONFIG, DISPATCHER_STOP_TIMEOUT, load_config, save_config, validate_config,
     is_dispatcher_running, read_dispatcher_pid,
-    list_tasks, sorted_queue, write_task,
+    list_tasks, sorted_queue, write_task, read_task,
+    resolve_task_id_prefix, task_to_queue_record,
+    parse_duration, format_duration,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
     kill_task_direct, kill_process_tree, is_cpu_task,
     is_paused, set_paused,
@@ -450,6 +463,8 @@ def cmd_clear_queue(args) -> None:
         return
     for f in queue_files:
         f.unlink(missing_ok=True)
+    # Wake the dispatcher so reservations for cleared tasks release immediately.
+    signal_dispatcher()
     n = len(queue_files)
     print(colour("✓", GREEN), f"Cleared {n} queued task{'s' if n != 1 else ''}.")
 
@@ -580,13 +595,12 @@ def cmd_kill_gpu(args) -> None:
     # Dispatcher is not running; handle kill + re-enqueue manually (no race).
     running_tasks = list_tasks(RUNNING_DIR)
     matching = [t for t in running_tasks if args.gpu in _task_gpu_indices(t)]
-    requeue_keys = ("id", "script", "workdir", "env", "priority", "enqueue_time", "depends_on", "gpu_count", "cpu")
     for task in matching:
         pid = task.get("pid")
         if pid:
             _kill_proc_group(pid)
         # Preserve enqueue_time so each task retains its original queue position.
-        requeue = {k: task[k] for k in requeue_keys if k in task}
+        requeue = task_to_queue_record(task)
         write_task(QUEUE_DIR, requeue)
         task["_path"].unlink(missing_ok=True)
         print(colour("✓", GREEN),
@@ -679,6 +693,275 @@ def cmd_nuke(args) -> None:
               f"Cleared {n} queued task{'s' if n != 1 else ''}.")
 
     print(colour("✓", GREEN), "Nuke complete.")
+
+
+# ── stats ─────────────────────────────────────────────────────────────────────
+
+def _parse_iso(value) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _stats_gpu_count(task: dict) -> int:
+    if is_cpu_task(task):
+        return 0
+    indices = _task_gpu_indices(task)
+    if indices:
+        return len(indices)
+    try:
+        return max(1, int(task.get("gpu_count", 1) or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def collect_stats(days: float) -> dict:
+    """Aggregate done/ + failed/ history from the last `days` days."""
+    now = datetime.now(tz=timezone.utc)
+    cutoff = now - timedelta(days=days)
+
+    n_done = n_failed = n_killed = 0
+    waits: list[float] = []
+    runtimes: list[float] = []
+    gpu_hours_total = 0.0
+    util_weighted = 0.0
+    util_runtime = 0.0
+    util_tasks = 0
+    per_gpu: dict[int, dict] = defaultdict(lambda: {"hours": 0.0, "tasks": 0})
+    per_day: dict[str, float] = defaultdict(float)
+    per_script: dict[str, dict] = defaultdict(
+        lambda: {"runs": 0, "failures": 0, "gpu_hours": 0.0,
+                 "runtimes": [], "peak_mem_mib": None}
+    )
+
+    for state, tasks in (("done", list_tasks(DONE_DIR)), ("failed", list_tasks(FAILED_DIR))):
+        for task in tasks:
+            end = _parse_iso(task.get("end_time"))
+            if end is None or end < cutoff:
+                continue
+            if state == "done":
+                n_done += 1
+            elif "returncode" in task:
+                n_failed += 1
+            else:
+                n_killed += 1
+
+            start = _parse_iso(task.get("start_time"))
+            enqueue = _parse_iso(task.get("enqueue_time"))
+            runtime = (end - start).total_seconds() if start else None
+            if runtime is not None and runtime >= 0:
+                runtimes.append(runtime)
+            else:
+                runtime = None
+            if start and enqueue:
+                wait = (start - enqueue).total_seconds()
+                if wait >= 0:
+                    waits.append(wait)
+
+            gpu_count = _stats_gpu_count(task)
+            script = task.get("script", "?")
+            entry = per_script[script]
+            entry["runs"] += 1
+            if state == "failed":
+                entry["failures"] += 1
+
+            if runtime is not None:
+                gpu_hours = runtime * gpu_count / 3600.0
+                gpu_hours_total += gpu_hours
+                entry["gpu_hours"] += gpu_hours
+                entry["runtimes"].append(runtime)
+                per_day[end.strftime("%Y-%m-%d")] += gpu_hours
+                for idx in _task_gpu_indices(task):
+                    per_gpu[idx]["hours"] += runtime / 3600.0
+                    per_gpu[idx]["tasks"] += 1
+
+            metrics = task.get("gpu_metrics") or {}
+            util = metrics.get("avg_util")
+            if isinstance(util, (int, float)) and runtime:
+                util_weighted += util * runtime
+                util_runtime += runtime
+                util_tasks += 1
+            peak = metrics.get("peak_mem_mib")
+            if isinstance(peak, (int, float)):
+                prev = entry["peak_mem_mib"]
+                entry["peak_mem_mib"] = max(prev, peak) if prev is not None else peak
+
+    def dist(values: list[float]) -> dict | None:
+        if not values:
+            return None
+        return {
+            "avg": sum(values) / len(values),
+            "p50": statistics.median(values),
+            "max": max(values),
+        }
+
+    scripts = [
+        {
+            "script": script,
+            "runs": e["runs"],
+            "failures": e["failures"],
+            "gpu_hours": round(e["gpu_hours"], 2),
+            "avg_runtime": (sum(e["runtimes"]) / len(e["runtimes"])) if e["runtimes"] else None,
+            "peak_mem_mib": e["peak_mem_mib"],
+        }
+        for script, e in per_script.items()
+    ]
+    scripts.sort(key=lambda s: (-s["gpu_hours"], -s["runs"]))
+
+    total = n_done + n_failed + n_killed
+    return {
+        "days": days,
+        "done": n_done,
+        "failed": n_failed,
+        "killed": n_killed,
+        "total": total,
+        "success_rate": (n_done / total) if total else None,
+        "gpu_hours_total": round(gpu_hours_total, 2),
+        "wait": dist(waits),
+        "runtime": dist(runtimes),
+        "avg_util": (util_weighted / util_runtime) if util_runtime else None,
+        "util_tasks": util_tasks,
+        "per_gpu": {
+            idx: {"hours": round(v["hours"], 2), "tasks": v["tasks"]}
+            for idx, v in sorted(per_gpu.items())
+        },
+        "per_day": [
+            {"date": day, "gpu_hours": round(hours, 2)}
+            for day, hours in sorted(per_day.items())
+        ],
+        "per_script": scripts,
+    }
+
+
+def _stats_bar(value: float, peak: float, width: int = 22) -> str:
+    if peak <= 0:
+        return ""
+    return "#" * max(1 if value > 0 else 0, round(value / peak * width))
+
+
+def _short_script(path: str) -> str:
+    parts = Path(path).parts
+    return str(Path(*parts[-2:])) if len(parts) >= 2 else path
+
+
+def cmd_stats(args) -> None:
+    stats = collect_stats(args.days)
+
+    if args.json:
+        import json
+        print(json.dumps(stats, indent=2))
+        return
+
+    window = f"last {args.days:g} day{'s' if args.days != 1 else ''}"
+    if not stats["total"]:
+        print(colour(f"No finished tasks in the {window}.", GREY))
+        return
+
+    rate = stats["success_rate"]
+    rate_str = f"{rate * 100:.1f}%" if rate is not None else "-"
+    rate_col = GREEN if (rate or 0) >= 0.9 else YELLOW if (rate or 0) >= 0.5 else RED
+    print(colour(f"GPU scheduler stats — {window}", BOLD))
+    print(f"  Tasks      : {stats['total']}  "
+          f"({colour(str(stats['done']) + ' done', GREEN)} · "
+          f"{colour(str(stats['failed']) + ' failed', RED)} · "
+          f"{stats['killed']} killed)   success {colour(rate_str, rate_col)}")
+    print(f"  GPU-hours  : {stats['gpu_hours_total']:.1f}")
+
+    def dist_line(label: str, d: dict | None) -> None:
+        if not d:
+            return
+        print(f"  {label:<11}: avg {format_duration(d['avg'])} · "
+              f"p50 {format_duration(d['p50'])} · max {format_duration(d['max'])}")
+
+    dist_line("Queue wait", stats["wait"])
+    dist_line("Runtime", stats["runtime"])
+    if stats["avg_util"] is not None:
+        print(f"  Utilization: {stats['avg_util']:.0f}% "
+              f"(runtime-weighted, {stats['util_tasks']} sampled tasks)")
+
+    if stats["per_gpu"]:
+        print()
+        print(colour("  Per GPU:", BOLD))
+        peak = max(v["hours"] for v in stats["per_gpu"].values())
+        for idx, v in stats["per_gpu"].items():
+            bar = _stats_bar(v["hours"], peak)
+            print(f"    GPU {idx:<3} {v['hours']:>7.1f} h  {bar:<22}  {v['tasks']} task{'s' if v['tasks'] != 1 else ''}")
+
+    days_shown = stats["per_day"][-14:]
+    if days_shown:
+        print()
+        print(colour("  GPU-hours by day:", BOLD))
+        peak = max(d["gpu_hours"] for d in days_shown)
+        for d in days_shown:
+            bar = _stats_bar(d["gpu_hours"], peak)
+            print(f"    {d['date']}  {bar:<22}  {d['gpu_hours']:.1f}")
+
+    if stats["per_script"]:
+        print()
+        print(colour("  Top scripts by GPU-hours:", BOLD))
+        for s in stats["per_script"][:10]:
+            avg_rt = format_duration(s["avg_runtime"]) if s["avg_runtime"] else "-"
+            fail_str = (
+                colour(f"{s['failures']} fail", RED) if s["failures"] else "0 fail"
+            )
+            mem_str = ""
+            if s["peak_mem_mib"] is not None:
+                mem_str = f"  peak mem {s['peak_mem_mib'] / 1024:.1f} GiB"
+            print(f"    {_short_script(s['script']):<40} {s['gpu_hours']:>7.1f} h  "
+                  f"{s['runs']:>3} runs  {fail_str}  avg {avg_rt}{mem_str}")
+    print()
+
+
+# ── wait ──────────────────────────────────────────────────────────────────────
+
+def cmd_wait(args) -> None:
+    try:
+        ids = [resolve_task_id_prefix(ref) for ref in args.task_ids]
+    except (LookupError, ValueError) as exc:
+        die(str(exc))
+
+    deadline = None
+    if args.timeout is not None:
+        try:
+            deadline = time.time() + parse_duration(args.timeout)
+        except ValueError as exc:
+            die(str(exc))
+
+    pending = list(dict.fromkeys(ids))
+    failures = 0
+    while pending:
+        for task_id in list(pending):
+            done_path = DONE_DIR / f"{task_id}.json"
+            failed_path = FAILED_DIR / f"{task_id}.json"
+            if done_path.exists():
+                print(colour("✓", GREEN), f"{task_id} done")
+                pending.remove(task_id)
+            elif failed_path.exists():
+                task = read_task(failed_path) or {}
+                rc = task.get("returncode")
+                reason = f"rc={rc}" if rc is not None else "killed"
+                note = task.get("failure_note")
+                suffix = f"  [{note}]" if note else ""
+                print(colour("✗", RED), f"{task_id} FAILED ({reason}){suffix}")
+                pending.remove(task_id)
+                failures += 1
+            elif not (QUEUE_DIR / f"{task_id}.json").exists() \
+                    and not (RUNNING_DIR / f"{task_id}.json").exists():
+                print(colour("✗", RED), f"{task_id} disappeared (deleted?)")
+                pending.remove(task_id)
+                failures += 1
+        if not pending:
+            break
+        if deadline is not None and time.time() >= deadline:
+            print(colour("✗", RED),
+                  f"timed out waiting for {len(pending)} task{'s' if len(pending) != 1 else ''}: "
+                  + " ".join(pending), file=sys.stderr)
+            sys.exit(124)
+        time.sleep(0.5)
+
+    sys.exit(1 if failures else 0)
 
 
 # ── CLI wiring ────────────────────────────────────────────────────────────────
@@ -784,6 +1067,23 @@ def main() -> None:
     p_add_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX",
                            help="GPU index to add.")
 
+    # stats
+    p_stats = sub.add_parser("stats", help="Usage statistics from task history.")
+    p_stats.add_argument("--days", type=float, default=7.0, metavar="N",
+                         help="History window in days (default: 7).")
+    p_stats.add_argument("--json", action="store_true",
+                         help="Emit machine-readable JSON.")
+
+    # wait
+    p_wait = sub.add_parser(
+        "wait",
+        help="Block until the given tasks finish; exit 0 only if all succeeded.",
+    )
+    p_wait.add_argument("task_ids", nargs="+", metavar="TASK_ID",
+                        help="Task ID(s) or unique prefixes to wait for.")
+    p_wait.add_argument("--timeout", "-t", default=None, metavar="DUR",
+                        help="Give up after DUR (e.g. 90s, 15m, 2h); exit 124.")
+
     # nuke
     p_nuke = sub.add_parser(
         "nuke",
@@ -812,6 +1112,8 @@ def main() -> None:
         "set-priority": cmd_priority,
         "kill-gpu":    cmd_kill_gpu,
         "add-gpu":     cmd_add_gpu,
+        "stats":       cmd_stats,
+        "wait":        cmd_wait,
         "nuke":        cmd_nuke,
     }
     dispatch[args.command](args)

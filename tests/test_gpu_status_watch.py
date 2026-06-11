@@ -420,6 +420,37 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIn("GPU_SCHEDULER_GPU_INDEX=", cpu_lines[2])
         self.assertIn("GPU_SCHEDULER_GPU_INDICES=", cpu_lines[2])
 
+    def test_log_detail_lines_show_recorded_gpu_metrics(self):
+        snapshot = {
+            "running": [],
+            "queue": [],
+            "done": [
+                {
+                    "id": "metrics_done",
+                    "script": "/work/train.sh",
+                    "workdir": "/work",
+                    "env": {},
+                    "gpu_indices": [1],
+                    "gpu_metrics": {"peak_mem_mib": 2048, "avg_util": 80.5, "samples": 12},
+                },
+            ],
+            "failed": [],
+        }
+
+        lines = self.status._log_detail_lines(snapshot, "metrics_done")
+        resources = [line for line in lines if line.startswith("Resources:")]
+        self.assertEqual(len(resources), 1)
+        self.assertIn("peak GPU mem 2.0 GiB", resources[0])
+        self.assertIn("avg util 80%", resources[0])
+        self.assertIn("12 samples", resources[0])
+
+        no_metrics = self.status._log_detail_lines(
+            {"running": [], "queue": [], "failed": [],
+             "done": [{"id": "plain", "script": "/w/x.sh", "workdir": "/w", "env": {}}]},
+            "plain",
+        )
+        self.assertFalse([line for line in no_metrics if line.startswith("Resources:")])
+
     def test_watch_help_advertises_task_actions(self):
         self.assertIn("r: retry", self.status.WATCH_LIST_HELP)
         self.assertIn("d: defer", self.status.WATCH_LIST_HELP)

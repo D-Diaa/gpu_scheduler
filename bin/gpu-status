@@ -464,7 +464,29 @@ def _log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
         extras.append(f"last failure: {task['last_failure']}")
     if extras:
         lines.append("Limits: " + "  ".join(extras))
+    resources = _task_resources_label(task)
+    if resources:
+        lines.append(resources)
     return lines
+
+
+def _task_resources_label(task: dict) -> str:
+    """'Resources: peak GPU mem 12.3 GiB · avg util 84% (n samples)' or ''."""
+    metrics = task.get("gpu_metrics")
+    if not isinstance(metrics, dict):
+        return ""
+    parts = []
+    peak = metrics.get("peak_mem_mib")
+    if isinstance(peak, (int, float)):
+        parts.append(f"peak GPU mem {peak / 1024:.1f} GiB")
+    util = metrics.get("avg_util")
+    if isinstance(util, (int, float)):
+        parts.append(f"avg util {util:.0f}%")
+    if not parts:
+        return ""
+    samples = metrics.get("samples")
+    suffix = f"  ({samples} sample{'s' if samples != 1 else ''})" if samples else ""
+    return "Resources: " + " · ".join(parts) + suffix
 
 
 def _read_log_tail(

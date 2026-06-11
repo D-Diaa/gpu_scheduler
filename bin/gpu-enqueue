@@ -6,6 +6,7 @@ Usage
 -----
   gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N]
               [--gpus N | --cpu] [--timeout DUR] [--retries N] [--after ID]
+              [--follow]
 
 Arguments
 ---------
@@ -23,6 +24,10 @@ Arguments
                   (seconds, or duration like 90s / 15m / 2h / 1h30m).
   --retries N     Auto-requeue the task up to N times if it exits nonzero
                   or times out (default: 0).
+  --follow        Stay attached after enqueueing: stream the task's log to
+                  stdout until it finishes, then exit with the task's return
+                  code (status lines go to stderr). Ctrl-C detaches without
+                  stopping the task.
 
 Output
 ------
@@ -60,6 +65,7 @@ Environment variables set by the dispatcher (available inside the script)
 import argparse
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -68,12 +74,93 @@ _LIB = Path.home() / ".gpu-scheduler" / "lib"
 sys.path.insert(0, str(_LIB))
 
 from common import (
-    QUEUE_DIR, SCHEDULER_HOME,
-    make_task_id, write_task, resolve_task_id_prefix,
+    QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR, SCHEDULER_HOME,
+    make_task_id, write_task, read_task, resolve_task_id_prefix,
     load_config, validate_config,
     parse_duration, signal_dispatcher,
-    colour, YELLOW, BOLD, GREEN, die,
+    colour, YELLOW, BOLD, GREEN, RED, CYAN, GREY, die,
 )
+
+
+def _note(text: str, *codes: str) -> None:
+    """Status line on stderr; stdout stays clean for the task ID + log."""
+    print(colour(text, *codes), file=sys.stderr, flush=True)
+
+
+def follow_task(task_id: str) -> int:
+    """Stream a task's log until it finishes; return its exit code.
+
+    Ctrl-C detaches (the task keeps running) and returns 130.
+    """
+    log_path = LOGS_DIR / f"{task_id}.log"
+    offset = 0
+    last_state = None
+
+    def emit_new_log() -> None:
+        nonlocal offset
+        if not log_path.exists():
+            return
+        try:
+            with open(log_path, "rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        if chunk:
+            offset += len(chunk)
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+
+    try:
+        while True:
+            if (DONE_DIR / f"{task_id}.json").exists() \
+                    or (FAILED_DIR / f"{task_id}.json").exists():
+                state = "finished"
+            elif (RUNNING_DIR / f"{task_id}.json").exists():
+                state = "running"
+            elif (QUEUE_DIR / f"{task_id}.json").exists():
+                state = "queued"
+            else:
+                state = "gone"
+
+            if state != last_state:
+                if state == "queued":
+                    _note(f"[{task_id}] waiting in queue …", GREY)
+                elif state == "running":
+                    task = read_task(RUNNING_DIR / f"{task_id}.json") or {}
+                    indices = task.get("gpu_indices") or []
+                    where = ("GPU " + ",".join(map(str, indices))) if indices else "CPU"
+                    _note(f"[{task_id}] started on {where}", CYAN)
+                last_state = state
+
+            emit_new_log()
+
+            if state == "finished":
+                emit_new_log()   # drain anything written between checks
+                done = read_task(DONE_DIR / f"{task_id}.json")
+                if done is not None:
+                    _note(f"[{task_id}] done (rc=0)", GREEN, BOLD)
+                    return 0
+                failed = read_task(FAILED_DIR / f"{task_id}.json") or {}
+                rc = failed.get("returncode")
+                note = failed.get("failure_note", "")
+                suffix = f" [{note}]" if note else ""
+                _note(f"[{task_id}] FAILED (rc={rc if rc is not None else '-'}){suffix}", RED, BOLD)
+                if isinstance(rc, int) and 0 < rc < 256:
+                    return rc
+                return 1
+            if state == "gone":
+                _note(f"[{task_id}] task disappeared (deleted?)", RED, BOLD)
+                return 1
+
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        _note(
+            f"\n[{task_id}] detached — task continues; "
+            f"reattach with: gpu-scheduler logs {task_id} -f",
+            YELLOW,
+        )
+        return 130
 
 
 def main() -> None:
@@ -100,6 +187,10 @@ def main() -> None:
     parser.add_argument("--retries", "-r", type=int, default=0, metavar="N",
                         help="Auto-requeue up to N times on nonzero exit or timeout "
                              "(default: 0).")
+    parser.add_argument("--follow", "-f", action="store_true",
+                        help="Stay attached: stream the task's log until it finishes "
+                             "and exit with the task's return code. Ctrl-C detaches "
+                             "without stopping the task.")
     parser.add_argument("--after", "-a", action="append", default=[],
                         metavar="TASK_ID",
                         help="Task ID(s) this task depends on (repeatable; comma-separated "
@@ -191,13 +282,16 @@ def main() -> None:
         task["max_retries"] = args.retries
     write_task(QUEUE_DIR, task)
 
-    print(task_id)
+    print(task_id, flush=True)
 
     # Poke the dispatcher so the task dispatches immediately instead of on
     # the next poll tick.
     if not signal_dispatcher():
         print(colour("warning: dispatcher is not running – start it with: gpu-scheduler start", YELLOW),
               file=sys.stderr)
+
+    if args.follow:
+        sys.exit(follow_task(task_id))
 
 
 if __name__ == "__main__":

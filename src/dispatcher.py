@@ -61,7 +61,7 @@ sys.path.insert(0, str(_LIB))
 from common import (
     SCHEDULER_HOME, QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
     EXIT_CODES_DIR, REQUESTS_DIR, REQUEST_RESULTS_DIR, CONFIG_FILE, PID_FILE,
-    LOCK_FILE, DISPATCHER_LOG,
+    LOCK_FILE, DISPATCHER_LOG, DEFAULT_CONFIG,
     load_config, validate_config, write_task, read_task, list_tasks, sorted_queue,
     task_ids_in, task_ids_in_all_state_dirs, task_to_queue_record,
     set_queued_task_priority, write_dispatcher_request_result,
@@ -75,7 +75,9 @@ KILL_TERM_TIMEOUT   = 8.0    # SIGTERM → SIGKILL escalation for task trees
 KILL_HARD_TIMEOUT   = 4.0    # SIGKILL → give-up window
 GATE_COOLDOWN       = 5.0    # per-GPU pause after a memory-readiness timeout
 SMI_PROBE_TIMEOUT   = 5.0    # max lifetime of one nvidia-smi probe
+SMI_PROBE_INTERVAL  = 0.5    # min spacing between gate probes on one GPU
 RESULTS_TTL         = 300.0  # request-results/ garbage collection age
+REQUEST_TTL         = 120.0  # requests older than this are expired, not executed
 FAST_TICK           = 0.05   # loop tick while launches/kills are in flight
 
 
@@ -103,11 +105,17 @@ def _kill_orphaned_warmups(gpu_indices: list) -> None:
 # ── Logging ───────────────────────────────────────────────────────────────────
 
 def _setup_logging() -> logging.Logger:
+    SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
     fmt = "%(asctime)s [%(levelname)s] %(message)s"
-    handlers: list[logging.Handler] = [
-        logging.FileHandler(DISPATCHER_LOG),
-        logging.StreamHandler(sys.stdout),
-    ]
+    handlers: list[logging.Handler] = [logging.FileHandler(DISPATCHER_LOG)]
+    # When daemonized, stdout is already redirected into DISPATCHER_LOG —
+    # a StreamHandler would write every line twice. Only mirror to stdout
+    # when it is a real terminal (foreground mode).
+    try:
+        if sys.stdout.isatty():
+            handlers.append(logging.StreamHandler(sys.stdout))
+    except (ValueError, OSError):
+        pass
     logging.basicConfig(level=logging.INFO, format=fmt, handlers=handlers)
     return logging.getLogger("dispatcher")
 
@@ -161,6 +169,106 @@ class AsyncSmiProbe:
             return True, None
 
 
+class MetricsSampler:
+    """Periodic whole-pool nvidia-smi sample attributed to running tasks.
+
+    One polled subprocess at a time, started at most every metrics_interval
+    seconds and only while at least one started GPU task exists. Parsed
+    samples update each allocation's peak-memory / utilization counters; the
+    aggregate is written into the task's done/failed JSON as "gpu_metrics".
+    With tasks_per_gpu > 1 co-located tasks share GPU-level numbers.
+    """
+
+    def __init__(self, log: logging.Logger):
+        self.log = log
+        self.proc: subprocess.Popen | None = None
+        self.started = 0.0
+        self.next_at = 0.0
+        self.unavailable = False   # nvidia-smi missing: stop trying
+
+    def tick(self, now: float, interval: float, allocations) -> None:
+        if self.unavailable or interval <= 0:
+            return
+        active = [
+            a for a in allocations
+            if not a.pending and not a.killing and a.gpu_indices
+        ]
+        if self.proc is not None:
+            self._collect(now, active)
+        elif active and now >= self.next_at:
+            self._start(now, interval, active)
+
+    def _start(self, now: float, interval: float, active: list) -> None:
+        indices = sorted({idx for a in active for idx in a.gpu_indices})
+        try:
+            self.proc = subprocess.Popen(
+                ["nvidia-smi",
+                 "--query-gpu=index,utilization.gpu,memory.used",
+                 "--format=csv,noheader,nounits",
+                 "--id=" + ",".join(str(i) for i in indices)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+            self.started = now
+            self.next_at = now + max(1.0, interval)
+        except OSError:
+            self.unavailable = True
+            self.log.info("nvidia-smi unavailable; per-task GPU telemetry disabled.")
+
+    def _collect(self, now: float, active: list) -> None:
+        if self.proc.poll() is None:
+            if now - self.started > SMI_PROBE_TIMEOUT:
+                try:
+                    self.proc.kill()
+                    self.proc.wait()
+                except Exception:
+                    pass
+                self.proc = None
+            return
+        try:
+            out, _ = self.proc.communicate(timeout=1)
+            rc = self.proc.returncode
+        except Exception:
+            out, rc = "", -1
+        self.proc = None
+        if rc != 0 or not (out or "").strip():
+            return
+        per_gpu = self._parse(out)
+        if not per_gpu:
+            return
+        for allocation in active:
+            utils = [per_gpu[i][0] for i in allocation.gpu_indices
+                     if i in per_gpu and per_gpu[i][0] is not None]
+            mems = [per_gpu[i][1] for i in allocation.gpu_indices
+                    if i in per_gpu and per_gpu[i][1] is not None]
+            if not utils and not mems:
+                continue
+            allocation.metric_samples += 1
+            if utils:
+                allocation.metric_util_sum += sum(utils) / len(utils)
+                allocation.metric_util_samples += 1
+            if mems:
+                allocation.metric_peak_mem = max(allocation.metric_peak_mem, max(mems))
+
+    @staticmethod
+    def _parse(out: str) -> dict[int, tuple[int | None, int | None]]:
+        def to_int(text: str) -> int | None:
+            try:
+                return int(float(text.strip()))
+            except ValueError:
+                return None
+
+        per_gpu: dict[int, tuple[int | None, int | None]] = {}
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) != 3:
+                continue
+            idx = to_int(parts[0])
+            if idx is None:
+                continue
+            per_gpu[idx] = (to_int(parts[1]), to_int(parts[2]))
+        return per_gpu
+
+
 # ── Slot / GPU state ──────────────────────────────────────────────────────────
 
 class Allocation:
@@ -188,6 +296,11 @@ class Allocation:
         self.pending = False
         self.killing = False
         self.timeout_deadline: float | None = None   # monotonic
+        # GPU telemetry accumulated by MetricsSampler while the task runs.
+        self.metric_samples = 0
+        self.metric_util_samples = 0
+        self.metric_util_sum = 0.0
+        self.metric_peak_mem = 0
 
 
 class Slot:
@@ -215,6 +328,7 @@ class GPU:
         self.warmup_stop_deadline: float | None = None
         self.gate_passed = False
         self.mem_probe: AsyncSmiProbe | None = None
+        self.mem_probe_next = 0.0
         self.mem_wait_deadline: float | None = None
         self.mem_wait_announced = False
         self.cooldown_until = 0.0
@@ -260,6 +374,7 @@ class GPU:
         self.gate_passed = False
         self.mem_wait_deadline = None
         self.mem_wait_announced = False
+        self.mem_probe_next = 0.0
         if self.mem_probe is not None:
             self.mem_probe.cancel()
             self.mem_probe = None
@@ -332,13 +447,16 @@ class Dispatcher:
         self._queue_cache      = TaskDirCache()
         self._was_paused       = is_paused()
         self._next_results_gc  = 0.0
+        self._metrics          = MetricsSampler(self.log)
 
         self._init_gpus()
         self._recover_running_tasks()
 
     def _acquire_singleton_lock(self) -> None:
         SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
-        self._lock_fh = open(LOCK_FILE, "w")
+        # "a" (not "w"): a losing contender must not truncate the lock file
+        # contents written by the live dispatcher before flock() rejects it.
+        self._lock_fh = open(LOCK_FILE, "a")
         try:
             fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -395,8 +513,11 @@ class Dispatcher:
         self.config["poll_interval"]       = new_cfg.get("poll_interval", 1.0)
         self.config["warmup_gb"]           = new_cfg.get("warmup_gb", 0.0)
         self.config["warmup_enabled"]      = new_cfg.get("warmup_enabled", True)
-        self.config["gpu_ready_free_frac"] = new_cfg.get("gpu_ready_free_frac", 0.0)
+        self.config["gpu_ready_free_frac"] = new_cfg.get(
+            "gpu_ready_free_frac", DEFAULT_CONFIG["gpu_ready_free_frac"])
         self.config["gpu_ready_timeout"]   = new_cfg.get("gpu_ready_timeout", 30.0)
+        self.config["metrics_interval"]    = new_cfg.get(
+            "metrics_interval", DEFAULT_CONFIG["metrics_interval"])
 
         # tasks_per_gpu: grow slots immediately; shrink is advisory (drain in place)
         new_tpg = new_cfg.get("tasks_per_gpu", 1)
@@ -894,6 +1015,7 @@ class Dispatcher:
                 t_path.unlink(missing_ok=True)
             self.log.info("%s: task %s killed and re-enqueued.", location, task_id)
         else:
+            self._attach_gpu_metrics(allocation)
             self._conclude_failure(
                 task, t_path,
                 returncode=None,
@@ -942,6 +1064,20 @@ class Dispatcher:
         if is_cpu_task(allocation.task):
             return "CPU"
         return f"GPU(s) {allocation.gpu_indices}"
+
+    def _attach_gpu_metrics(self, allocation: Allocation) -> None:
+        """Fold sampled telemetry into the task dict before it is finalized."""
+        if allocation.metric_samples <= 0:
+            return
+        metrics = {
+            "samples": allocation.metric_samples,
+            "peak_mem_mib": int(allocation.metric_peak_mem),
+        }
+        if allocation.metric_util_samples:
+            metrics["avg_util"] = round(
+                allocation.metric_util_sum / allocation.metric_util_samples, 1
+            )
+        allocation.task["gpu_metrics"] = metrics
 
     # ── Timeouts ──────────────────────────────────────────────────────────────
 
@@ -1057,10 +1193,27 @@ class Dispatcher:
             state="queue",
         )
 
+    def _request_expired(self, request: dict) -> bool:
+        """A leftover request (e.g. the dispatcher died before processing it)
+        must not fire long after the user issued it."""
+        try:
+            created = datetime.fromisoformat(request.get("created_at", ""))
+        except (TypeError, ValueError):
+            return False
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        age = (datetime.now(tz=timezone.utc) - created).total_seconds()
+        return age > REQUEST_TTL
+
     def _process_dispatcher_request(self, request: dict) -> None:
         request_id = request["id"]
         action = request.get("action")
         try:
+            if self._request_expired(request):
+                raise ValueError(
+                    f"request expired (older than {REQUEST_TTL:.0f}s); not executing "
+                    f"{action} — re-run the command if still wanted"
+                )
             if action == "preempt":
                 self._request_preempt(request_id, request.get("task_ref", ""))
             elif action == "kill_task":
@@ -1292,11 +1445,16 @@ class Dispatcher:
             gpu.mem_wait_deadline = now + self.config.get("gpu_ready_timeout", 30.0)
 
         if gpu.mem_probe is None:
+            # Pace the probes: the loop ticks at FAST_TICK while a launch is in
+            # flight, and respawning nvidia-smi 20×/s per GPU is pure waste.
+            if now < gpu.mem_probe_next:
+                return "wait"
             gpu.mem_probe = AsyncSmiProbe(gpu.index)
         finished, frac = gpu.mem_probe.result()
         if not finished:
             return "wait"
         gpu.mem_probe = None
+        gpu.mem_probe_next = now + SMI_PROBE_INTERVAL
 
         if frac is None:
             # Cannot query (no nvidia-smi) → don't block dispatch.
@@ -1652,6 +1810,7 @@ class Dispatcher:
                 except Exception:
                     pass
 
+            self._attach_gpu_metrics(allocation)
             if rc == 0:
                 self._finalize_task(task, t_path, returncode=rc)
                 self.log.info("%s: task %s done.", self._allocation_location(allocation), task_id)
@@ -1732,6 +1891,11 @@ class Dispatcher:
                 #    busy queue no longer churns warmup start/stop between tasks.
                 self._start_idle_warmups()
 
+                self._metrics.tick(
+                    time.monotonic(),
+                    self.config.get("metrics_interval", 0.0),
+                    self.allocations.values(),
+                )
                 self._gc_request_results()
 
                 in_flight = bool(self.pending_launches or self.pending_kills)

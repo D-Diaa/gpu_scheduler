@@ -58,6 +58,9 @@ DEFAULT_CONFIG = {
     # released, so a vLLM task can't OOM on a still-occupied GPU. 0 disables the check.
     "gpu_ready_free_frac": 0.90,
     "gpu_ready_timeout":   30.0,  # Max seconds to wait for that memory to release.
+    # Seconds between nvidia-smi samples used to record per-task GPU telemetry
+    # (peak memory / average utilization) into done/failed task JSON. 0 disables.
+    "metrics_interval":    10.0,
 }
 
 DISPATCHER_STOP_TIMEOUT = 60.0
@@ -150,6 +153,7 @@ def validate_config(cfg: dict) -> dict:
         tasks_per_gpu = int(cfg.get("tasks_per_gpu", DEFAULT_CONFIG["tasks_per_gpu"]))
         ready_frac = float(cfg.get("gpu_ready_free_frac", DEFAULT_CONFIG["gpu_ready_free_frac"]))
         ready_timeout = float(cfg.get("gpu_ready_timeout", DEFAULT_CONFIG["gpu_ready_timeout"]))
+        metrics_interval = float(cfg.get("metrics_interval", DEFAULT_CONFIG["metrics_interval"]))
     except (TypeError, ValueError):
         raise ValueError("numeric config values must be valid numbers")
 
@@ -163,6 +167,8 @@ def validate_config(cfg: dict) -> dict:
         raise ValueError("gpu_ready_free_frac must be between 0 and 1")
     if ready_timeout < 0:
         raise ValueError("gpu_ready_timeout must be >= 0")
+    if metrics_interval < 0:
+        raise ValueError("metrics_interval must be >= 0")
 
     normalized = dict(cfg)
     normalized["gpu_indices"] = gpu_indices
@@ -172,6 +178,7 @@ def validate_config(cfg: dict) -> dict:
     normalized["tasks_per_gpu"] = tasks_per_gpu
     normalized["gpu_ready_free_frac"] = ready_frac
     normalized["gpu_ready_timeout"] = ready_timeout
+    normalized["metrics_interval"] = metrics_interval
     return normalized
 
 def save_config(cfg: dict) -> None:
@@ -335,6 +342,7 @@ QUEUE_TASK_KEYS = (
     "timeout",
     "max_retries",
     "attempt",
+    "last_failure",
 )
 
 
@@ -603,15 +611,15 @@ def preempt_running_task_direct(task_ref: str, *, fresh_enqueue_time: bool = Tru
     if not task:
         raise LookupError(f"running task metadata unreadable: {task_id}")
 
+    queue_path = QUEUE_DIR / f"{task_id}.json"
+    if queue_path.exists():
+        raise FileExistsError(f"task already exists in queue: {task_id}")
+
     pid = task.get("pid")
     if pid:
         kill_proc_group(int(pid))
 
     queued = task_to_queue_record(task, fresh_enqueue_time=fresh_enqueue_time)
-    queue_path = QUEUE_DIR / f"{task_id}.json"
-    if queue_path.exists():
-        raise FileExistsError(f"task already exists in queue: {task_id}")
-
     write_task(QUEUE_DIR, queued)
     running_path.unlink(missing_ok=True)
     _cleanup_exit_code(task_id)

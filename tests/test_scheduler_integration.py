@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -69,7 +70,8 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def write_config(self, *, tasks_per_gpu=1, ready_free_frac=0.0, ready_timeout=0.2,
-                     gpu_indices=None, poll_interval=0.05, warmup_enabled=True):
+                     gpu_indices=None, poll_interval=0.05, warmup_enabled=True,
+                     metrics_interval=0.0):
         cfg = {
             "gpu_indices": [0] if gpu_indices is None else gpu_indices,
             "warmup_gb": 0.0,
@@ -78,6 +80,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
             "tasks_per_gpu": tasks_per_gpu,
             "gpu_ready_free_frac": ready_free_frac,
             "gpu_ready_timeout": ready_timeout,
+            "metrics_interval": metrics_interval,
         }
         (self.sched / "config.json").write_text(json.dumps(cfg) + "\n")
 
@@ -724,6 +727,202 @@ class SchedulerIntegrationTests(unittest.TestCase):
         finishes = (self.work / "finishes.log").read_text().splitlines()
         self.assertEqual(sorted(starts), sorted(task_ids))
         self.assertEqual(sorted(finishes), sorted(task_ids))
+        self.stop_dispatcher(d)
+
+
+    def test_daemonized_start_logs_each_line_once(self):
+        # Regression: the daemon used to install a FileHandler *and* a stdout
+        # StreamHandler with stdout redirected into the same file → every
+        # dispatcher.log line was duplicated.
+        self.write_config(gpu_indices=[])
+        self.run_cli("gpu-scheduler", "start")
+        try:
+            log = self.sched / "dispatcher.log"
+            self.wait_for(lambda: log.exists() and "Dispatcher started" in log.read_text())
+            lines = log.read_text().splitlines()
+            started = [l for l in lines if "Dispatcher started (PID" in l]
+            self.assertEqual(len(started), 1, f"duplicated log lines:\n" + "\n".join(lines))
+            managing = [l for l in lines if "Managing GPUs" in l]
+            self.assertEqual(len(managing), 1)
+        finally:
+            pid_file = self.sched / "dispatcher.pid"
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
+                except (ValueError, ProcessLookupError):
+                    pass
+            self.wait_for(lambda: not pid_file.exists(), timeout=5)
+
+    def test_kill_gpu_stopped_path_preserves_timeout_and_retries(self):
+        self.write_config(gpu_indices=[0])
+        script = self.write_script("limits.sh", "sleep 5\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli(
+            "gpu-enqueue", script, "--timeout", "60", "--retries", "2"
+        ).stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        original_enqueue_time = self.task_json("running", task_id)["enqueue_time"]
+        self.stop_dispatcher(d)
+
+        self.run_cli("gpu-scheduler", "kill-gpu", "0")
+
+        queued = self.task_json("queue", task_id)
+        self.assertEqual(queued["timeout"], 60.0)
+        self.assertEqual(queued["max_retries"], 2)
+        self.assertEqual(queued["enqueue_time"], original_enqueue_time)
+        for key in ("pid", "start_time", "gpu_index", "gpu_indices"):
+            self.assertNotIn(key, queued)
+
+    def test_stale_request_is_expired_not_executed(self):
+        self.write_config(gpu_indices=[])
+        script = self.write_script("stale_target.sh", "true\n")
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+
+        request_id = "20200101_000000_stale1"
+        (self.sched / "requests" / f"{request_id}.json").write_text(json.dumps({
+            "id": request_id,
+            "action": "kill_task",
+            "task_ref": task_id,
+            "created_at": "2020-01-01T00:00:00+00:00",
+        }) + "\n")
+
+        d = self.start_dispatcher()
+        self.wait_for(lambda: not (self.sched / "requests" / f"{request_id}.json").exists())
+
+        # The stale kill must NOT have fired; gpu_indices=[] means the task
+        # can never dispatch, so it must still sit in the queue.
+        self.assertTrue((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertFalse((self.sched / "failed" / f"{task_id}.json").exists())
+        result = json.loads(
+            (self.sched / "request-results" / f"{request_id}.json").read_text()
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("expired", result["message"])
+        self.stop_dispatcher(d)
+
+    def test_task_gpu_metrics_recorded_with_fake_nvidia_smi(self):
+        self.write_config(gpu_indices=[0], metrics_interval=0.2)
+        fake_smi = self.fakebin / "nvidia-smi"
+        fake_smi.write_text(
+            "#!/usr/bin/env bash\n"
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    *utilization.gpu*) echo "0, 77, 1234"; exit 0;;\n'
+            "  esac\n"
+            "done\n"
+            'echo "950, 1000"\n'
+        )
+        fake_smi.chmod(0o755)
+        script = self.write_script("telemetry.sh", "sleep 1.0\n")
+
+        d = self.start_dispatcher()
+        task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
+        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=6)
+
+        done = self.task_json("done", task_id)
+        self.assertIn("gpu_metrics", done)
+        self.assertEqual(done["gpu_metrics"]["peak_mem_mib"], 1234)
+        self.assertEqual(done["gpu_metrics"]["avg_util"], 77.0)
+        self.assertGreaterEqual(done["gpu_metrics"]["samples"], 1)
+        self.stop_dispatcher(d)
+
+    def test_stats_json_aggregates_history(self):
+        self.write_config(gpu_indices=[0, 1])
+        now = datetime.now(tz=timezone.utc)
+
+        def iso(minutes_ago: float) -> str:
+            return (now - timedelta(minutes=minutes_ago)).isoformat()
+
+        records = [
+            ("done", {
+                "id": "20260601_000000_statsa", "script": "/work/train.sh",
+                "enqueue_time": iso(62), "start_time": iso(61), "end_time": iso(1),
+                "gpu_count": 1, "gpu_indices": [0], "returncode": 0,
+                "gpu_metrics": {"peak_mem_mib": 2048, "avg_util": 80.0, "samples": 5},
+            }),
+            ("done", {
+                "id": "20260601_000000_statsb", "script": "/work/ddp.sh",
+                "enqueue_time": iso(40), "start_time": iso(31), "end_time": iso(1),
+                "gpu_count": 2, "gpu_indices": [0, 1], "returncode": 0,
+            }),
+            ("failed", {
+                "id": "20260601_000000_statsc", "script": "/work/eval.sh",
+                "enqueue_time": iso(15), "start_time": iso(11), "end_time": iso(1),
+                "gpu_count": 1, "gpu_indices": [1], "returncode": 3,
+            }),
+            ("failed", {
+                "id": "20260601_000000_statsd", "script": "/work/eval.sh",
+                "enqueue_time": iso(5), "end_time": iso(1),
+                "gpu_count": 1, "failure_note": "killed before start",
+            }),
+        ]
+        for state, record in records:
+            (self.sched / state / f"{record['id']}.json").write_text(json.dumps(record) + "\n")
+
+        out = self.run_cli("gpu-scheduler", "stats", "--json", "--days", "7").stdout
+        stats = json.loads(out)
+
+        self.assertEqual(stats["done"], 2)
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(stats["killed"], 1)
+        self.assertEqual(stats["total"], 4)
+        self.assertAlmostEqual(stats["success_rate"], 0.5)
+        # 60 min × 1 GPU + 30 min × 2 GPUs + 10 min × 1 GPU = 2h10m GPU-hours
+        self.assertAlmostEqual(stats["gpu_hours_total"], 2.17, places=2)
+        self.assertAlmostEqual(stats["avg_util"], 80.0)
+        self.assertEqual(stats["util_tasks"], 1)
+        self.assertEqual(stats["per_gpu"]["0"]["tasks"], 2)
+        self.assertEqual(stats["per_gpu"]["1"]["tasks"], 2)
+        self.assertAlmostEqual(stats["per_gpu"]["0"]["hours"], 1.5, places=2)
+        scripts = {s["script"]: s for s in stats["per_script"]}
+        self.assertEqual(scripts["/work/eval.sh"]["runs"], 2)
+        self.assertEqual(scripts["/work/eval.sh"]["failures"], 2)
+        self.assertEqual(scripts["/work/train.sh"]["peak_mem_mib"], 2048)
+        # Human-readable mode renders without crashing.
+        human = self.run_cli("gpu-scheduler", "stats").stdout
+        self.assertIn("GPU scheduler stats", human)
+        self.assertIn("Top scripts", human)
+
+    def test_wait_returns_when_tasks_finish_and_propagates_failure(self):
+        self.write_config(tasks_per_gpu=2)
+        ok = self.write_script("wait_ok.sh", "sleep 0.4\n")
+        bad = self.write_script("wait_bad.sh", "sleep 0.4\nexit 5\n")
+
+        d = self.start_dispatcher()
+        ok_id = self.run_cli("gpu-enqueue", ok).stdout.strip()
+        bad_id = self.run_cli("gpu-enqueue", bad).stdout.strip()
+
+        mixed = self.run_cli("gpu-scheduler", "wait", ok_id, bad_id, check=False)
+        self.assertEqual(mixed.returncode, 1)
+        self.assertIn(f"{ok_id} done", mixed.stdout)
+        self.assertIn("FAILED (rc=5)", mixed.stdout)
+
+        ok_only = self.run_cli("gpu-scheduler", "wait", ok_id)
+        self.assertEqual(ok_only.returncode, 0)
+
+        timed_out = self.run_cli(
+            "gpu-scheduler", "wait", ok_id, bad_id, "--timeout", "1", check=False
+        )
+        # Both already finished: even with a timeout this returns immediately.
+        self.assertEqual(timed_out.returncode, 1)
+        self.stop_dispatcher(d)
+
+    def test_enqueue_follow_streams_log_and_exits_with_task_rc(self):
+        self.write_config(tasks_per_gpu=2)
+        ok = self.write_script("follow_ok.sh", 'echo "hello-follow-stdout"\n')
+        bad = self.write_script("follow_bad.sh", 'echo "follow-bad-ran"\nexit 7\n')
+
+        d = self.start_dispatcher()
+        good = self.run_cli("gpu-enqueue", ok, "--follow")
+        self.assertEqual(good.returncode, 0)
+        self.assertIn("hello-follow-stdout", good.stdout)
+        self.assertIn("done (rc=0)", good.stderr)
+
+        failed = self.run_cli("gpu-enqueue", bad, "--follow", check=False)
+        self.assertEqual(failed.returncode, 7)
+        self.assertIn("follow-bad-ran", failed.stdout)
+        self.assertIn("FAILED (rc=7)", failed.stderr)
         self.stop_dispatcher(d)
 
 
