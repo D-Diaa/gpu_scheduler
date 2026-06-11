@@ -39,6 +39,7 @@ an AI agent.  Read this before issuing any commands.
 | `~/.gpu-scheduler/dispatcher.log` | Dispatcher daemon log |
 | `~/.gpu-scheduler/dispatcher.pid` | Daemon PID (exists only while running) |
 | `~/.gpu-scheduler/dispatcher.lock` | Singleton lock held by the live dispatcher |
+| `~/.gpu-scheduler/paused` | Exists while dispatching is paused (`gpu-scheduler pause`) |
 | `~/.local/bin/gpu-scheduler` | Main daemon CLI |
 | `~/.local/bin/gpu-enqueue` | Enqueue a task |
 | `~/.local/bin/gpu-delete` | Delete a queued task |
@@ -50,12 +51,13 @@ an AI agent.  Read this before issuing any commands.
 
 ```json
 {
-  "gpu_indices":   [0, 1, 2],   // GPU indices owned by the scheduler
-  "warmup_gb":     0.0,         // Warmup target GB; 0 = auto (80% of free GPU VRAM)
-  "poll_interval": 1.0,         // seconds between dispatcher loop ticks
-  "tasks_per_gpu": 1,           // max concurrent tasks per GPU (slots per GPU)
-  "gpu_ready_free_frac": 0.90,  // required free VRAM before first task on an idle GPU
-  "gpu_ready_timeout": 30.0     // max seconds to wait for warmup memory to release
+  "gpu_indices":        [0, 1, 2],  // GPU indices owned by the scheduler
+  "warmup_enabled":     true,       // false = disable idle-GPU warmup matmul entirely
+  "warmup_gb":          0.0,        // Warmup target GB; 0 = auto (80% of free GPU VRAM)
+  "poll_interval":      1.0,        // seconds between dispatcher loop ticks
+  "tasks_per_gpu":      1,          // max concurrent tasks per GPU (slots per GPU)
+  "gpu_ready_free_frac": 0.90,      // required free VRAM before first task on an idle GPU
+  "gpu_ready_timeout":  30.0        // max seconds to wait for warmup memory to release
 }
 ```
 
@@ -76,9 +78,16 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
   "priority":     0,
   "enqueue_time": "2024-05-27T12:34:56.789+00:00",
   "depends_on":   ["20240527_123000_parent"],
-  "gpu_count":    2
+  "gpu_count":    2,
+  "timeout":      3600.0,
+  "max_retries":  3,
+  "attempt":      1
 }
 ```
+
+`timeout` is seconds; omit or `null` for no limit. `max_retries` is the maximum
+number of automatic requeue attempts; `attempt` is incremented on each retry and
+preserved across retries.
 
 ### Additional fields added when task starts (running/)
 ```json
@@ -127,6 +136,9 @@ gpu-scheduler init --gpus 0,1 --warmup-gb 10 --poll 0.5
 # Init with 4 concurrent tasks per GPU
 gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
 
+# Init with warmup disabled
+gpu-scheduler init --gpus 0,1 --no-warmup
+
 # Tune the idle-GPU readiness check
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 
@@ -148,8 +160,18 @@ gpu-scheduler status
 # Show full dispatcher log (last 100 lines)
 gpu-scheduler logs
 
+# Follow the dispatcher log (like tail -f)
+gpu-scheduler logs -f
+
 # Show a task's stdout/stderr log
 gpu-scheduler logs <task_id>
+
+# Follow a task log live
+gpu-scheduler logs <task_id> -f
+
+# Pause/resume queue dispatching (running tasks unaffected)
+gpu-scheduler pause
+gpu-scheduler resume
 ```
 
 ### Enqueueing tasks
@@ -179,6 +201,15 @@ gpu-enqueue preprocess.sh --cpu
 
 # Run only after another task succeeds
 gpu-enqueue eval.sh --after 20240527_123456_abc123
+
+# Kill the task if it runs longer than 2 hours
+gpu-enqueue long_train.sh --timeout 2h
+
+# Auto-requeue up to 3 times on nonzero exit or timeout
+gpu-enqueue flaky.sh --retries 3
+
+# Combine timeout and retries
+gpu-enqueue long_train.sh --timeout 1h30m --retries 2
 ```
 
 `--after` accepts full IDs or unique prefixes. Dependencies are stored as full
@@ -194,6 +225,15 @@ later tasks at the same priority may backfill; lower-priority tasks cannot.
 warmup, choosing a GPU, or reserving slots. They still honor priority/FIFO,
 dependencies, retries, defer/kill, and normal task logging. Their GPU scheduler
 environment values are empty except `GPU_SCHEDULER_GPU_COUNT=0`.
+
+`--timeout DUR` stores `timeout` (seconds) on the task. Duration formats: bare
+seconds (`90`), or with unit suffix (`90s`, `15m`, `2h`, `1h30m`, `1.5h`). The
+dispatcher kills the process tree when the deadline is reached. On timeout the
+task moves to `failed/` and, if `max_retries` allows, is automatically requeued.
+
+`--retries N` stores `max_retries=N`. On each nonzero exit or timeout, the
+dispatcher requeues the task (incrementing `attempt`) until the retry budget is
+exhausted. The script, workdir, environment, priority, and timeout are preserved.
 
 ### Deleting queued tasks
 
@@ -289,15 +329,18 @@ gpu-status --json
 `gpu-status` exits 0 if dispatcher is running, 1 if stopped.
 
 `gpu-status --watch` opens a persistent terminal UI. It shows per-managed-GPU
-compute utilization and memory bars, grouped task lists for running, queued,
-completed, and failed tasks, and lets the user select any task with Up/Down or
-`j`/`k`. Left/Right jumps between sections. Enter or Space tails the selected
-task log; Enter or Space again returns to the task list. `r` retries a selected
-failed task, `d` defers a selected running task, `x` kills a selected queued or
-running task, and `p` edits a selected queued task's priority. Queue rows
-waiting on dependencies are highlighted; other queued rows are neutral. The log
-view also shows scheduler-provided environment variables and task-specific env
-vars. `q` or Esc exits.
+compute utilization and memory bars (color-coded: green=busy, yellow=warmup
+running, dim=idle), a utilization sparkline history, and activity label
+(busy/warm/idle). Grouped task lists for running, queued, completed, and failed
+tasks. Navigation: Up/Down or `j`/`k` to select; Left/Right to jump sections;
+PgUp/PgDn to page. Enter or Space tails the selected task log; Enter or Space
+again returns. `r` retries a failed task, `d` defers a running task, `x` kills
+a queued or running task, `p` edits a queued task's priority, `P` toggles
+pause/resume dispatching. Queue rows waiting on dependencies are highlighted;
+other queued rows are neutral. The log view shows scheduler-provided environment
+variables, task-specific env vars, timeout, and retry attempt count. Snapshot
+loading and task actions run on background threads so cursor movement stays
+instant. `q` or Esc exits.
 
 ---
 
@@ -330,6 +373,8 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
 
 ## Warmup behaviour
 
+- Warmup can be disabled entirely by setting `warmup_enabled: false` in
+  `config.json` (or `gpu-scheduler init --no-warmup`).
 - When **all slots on a GPU are empty** (fully idle), the dispatcher starts
   `warmup.py` on it as a subprocess (`CUDA_VISIBLE_DEVICES=<idx>`).
 - Warmup does **not** run on a GPU that has any running tasks, even if free
@@ -358,7 +403,7 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
 |---|---|
 | `SIGTERM` | Graceful shutdown (stops warmup processes, exits loop; running tasks continue) |
 | `SIGINT` | Same as SIGTERM |
-| `SIGHUP` | Reload config: `poll_interval`, `warmup_gb`, `tasks_per_gpu`, and `gpu_indices` (adds/removes GPUs live; removed GPUs have their running tasks killed and re-enqueued; increasing `tasks_per_gpu` takes effect immediately, decreasing drains in place) |
+| `SIGHUP` | Wake immediately; reload config if `config.json` changed on disk — reloads `poll_interval`, `warmup_gb`, `warmup_enabled`, `tasks_per_gpu`, and `gpu_indices` (adds/removes GPUs live; removed GPUs have their running tasks killed and re-enqueued; increasing `tasks_per_gpu` takes effect immediately, decreasing drains in place) |
 
 Only one dispatcher can run at a time. A lock file prevents concurrent starts,
 and startup reattaches live tasks from `running/` before dispatching more work
@@ -422,6 +467,7 @@ kill -HUP $(cat ~/.gpu-scheduler/dispatcher.pid)
 ├── dispatcher.log
 ├── dispatcher.pid        ← only while running
 ├── dispatcher.lock       ← held by live dispatcher
+├── paused                ← exists while dispatching is paused
 ├── exit-codes/           ← task return-code sidecars for restart recovery
 ├── lib/
 │   ├── common.py
