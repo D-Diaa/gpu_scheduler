@@ -14,7 +14,7 @@ dependencies, and safe recovery across dispatcher restarts.
 
 - FIFO queueing within integer priority buckets.
 - Configurable GPU pool and `tasks_per_gpu` slot count.
-- Per-task GPU counts with exclusive whole-GPU allocation for multi-GPU tasks.
+- Per-task GPU counts, with `--exclusive` whole-GPU allocation when needed.
 - CPU-only tasks that share the same priority/dependency queue without taking a
   GPU slot.
 - Per-task working directory, environment variables, and stdout/stderr logs.
@@ -23,7 +23,7 @@ dependencies, and safe recovery across dispatcher restarts.
   out into indexed tasks with `GPU_SCHEDULER_ARRAY_INDEX` set.
 - Per-task wall-clock timeouts (`--timeout`) that kill a task if it runs too long.
 - Per-task auto-retry (`--retries N`) that requeues on nonzero exit or timeout.
-- Anti-starvation draining: a multi-GPU task blocked too long reserves GPUs and
+- Anti-starvation draining: a blocked whole-GPU task reserves GPUs and
   suspends same-priority backfill on them until it can launch
   (`multi_gpu_drain_sec`).
 - History garbage collection (`gpu-scheduler gc`) for old task records and logs.
@@ -143,7 +143,7 @@ gpu-scheduler init --gpus 0,1 --warmup-gb 10 --poll 0.5
 gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 gpu-scheduler init --gpus 0,1 --no-warmup
-gpu-scheduler init --gpus 0,1 --drain-after 5m     # multi-GPU anti-starvation ('off' disables)
+gpu-scheduler init --gpus 0,1 --drain-after 5m     # whole-GPU anti-starvation ('off' disables)
 
 gpu-scheduler start
 gpu-scheduler start --foreground
@@ -216,6 +216,7 @@ gpu-enqueue ./eval.sh --env MODEL=/ckpt/best.pt --env BATCH=64
 gpu-enqueue ./urgent.sh --priority -1
 gpu-enqueue ./sweep.sh --priority 10
 gpu-enqueue ./train_ddp.sh --gpus 2
+gpu-enqueue ./memory_hungry_train.sh --exclusive
 gpu-enqueue ./preprocess.sh --cpu
 gpu-enqueue ./eval.sh --after <task_id>
 gpu-enqueue ./long_train.sh --timeout 2h
@@ -228,11 +229,13 @@ gpu-enqueue ./sweep.sh --array 2-5      # indices 2,3,4,5
 Lower priority numbers run first. Within the same priority, tasks run FIFO by
 `enqueue_time`. `--gpus N` requests multiple GPUs for one task. A multi-GPU task
 waits for `N` fully idle managed GPUs, reserves every slot on those GPUs, and
-runs with a comma-separated `CUDA_VISIBLE_DEVICES` value. If an earlier task at
-the same priority cannot fit yet, later same-priority tasks may backfill; lower
-priority tasks do not jump it. Once a blocked multi-GPU task has waited
-`multi_gpu_drain_sec` (default 10 minutes), the GPUs it needs stop accepting
-backfill and drain to idle so the task can launch.
+runs with a comma-separated `CUDA_VISIBLE_DEVICES` value. `--exclusive` gives a
+single-GPU task the same whole-GPU guarantee; it reserves every slot on its GPU
+when `tasks_per_gpu` is greater than one. If an earlier task at the same priority
+cannot fit yet, later same-priority tasks may backfill; lower priority tasks do
+not jump it. Once a blocked whole-GPU task has waited `multi_gpu_drain_sec`
+(default 10 minutes), the GPUs it needs stop accepting backfill and drain to
+idle so the task can launch.
 
 `--array N` enqueues a job array: `N` independent tasks with indices `0..N-1`
 (or `--array A-B` for an inclusive range). Each task carries the same script,
@@ -355,7 +358,7 @@ Fields:
 | `tasks_per_gpu` | Number of concurrent task slots per GPU |
 | `gpu_ready_free_frac` | Required free VRAM fraction before first task on an idle GPU; `0` disables |
 | `gpu_ready_timeout` | Max seconds to wait for free VRAM before deferring dispatch |
-| `multi_gpu_drain_sec` | Seconds a blocked multi-GPU task waits before GPUs are drained for it; `0` disables anti-starvation draining |
+| `multi_gpu_drain_sec` | Seconds a blocked whole-GPU task waits before GPUs are drained for it; `0` disables anti-starvation draining |
 
 `gpu-scheduler add-gpu`, `gpu-scheduler kill-gpu`, and `SIGHUP` reload the live
 dispatcher configuration. Increasing `tasks_per_gpu` takes effect immediately;

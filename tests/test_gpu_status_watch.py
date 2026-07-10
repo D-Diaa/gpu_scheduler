@@ -192,6 +192,23 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
 
         self.assertEqual(snapshot["slots"], {"total": 4, "used": 4, "free": 0})
 
+    def test_watch_snapshot_counts_single_gpu_exclusive_slots(self):
+        self.write_config()
+        self.write_task(
+            "running",
+            "run_exclusive",
+            start_time="2026-06-06T00:01:00+00:00",
+            gpu_count=1,
+            gpu_indices=[0],
+            gpu_index=0,
+            exclusive=True,
+            pid=11,
+        )
+
+        snapshot = self.status._load_status_snapshot(done_limit=0, failed_limit=0)
+
+        self.assertEqual(snapshot["slots"], {"total": 4, "used": 2, "free": 2})
+
     def test_cpu_tasks_use_zero_slots_and_cpu_labels(self):
         self.write_config()
         self.write_task(

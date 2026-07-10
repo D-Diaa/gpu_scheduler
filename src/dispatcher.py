@@ -548,6 +548,20 @@ class Dispatcher:
             for gpu in self.gpus.values():
                 if new_tpg > len(gpu.slots):
                     gpu.slots.extend(Slot() for _ in range(new_tpg - len(gpu.slots)))
+                    # A live capacity increase must not punch new holes in a
+                    # whole-GPU allocation. This also preserves the existing
+                    # guarantee for multi-GPU tasks.
+                    exclusive_allocation = next(
+                        (
+                            slot.allocation for slot in gpu.slots
+                            if slot.allocation is not None
+                            and self._task_requires_exclusive_gpus(slot.allocation.task)
+                        ),
+                        None,
+                    )
+                    if exclusive_allocation is not None:
+                        for slot in gpu.free_slots():
+                            slot.allocation = exclusive_allocation
                 if new_tpg < len(gpu.slots):
                     while len(gpu.slots) > new_tpg and gpu.slots[-1].is_free:
                         gpu.slots.pop()
@@ -730,6 +744,18 @@ class Dispatcher:
             return max(1, len(recorded))
         return int(raw_count)
 
+    def _task_requires_exclusive_gpus(self, task: dict, gpu_count: int | None = None) -> bool:
+        """Whether a GPU task must reserve every slot on its assigned GPU(s)."""
+        if is_cpu_task(task):
+            return False
+        if task.get("exclusive") is True:
+            return True
+        if gpu_count is None:
+            gpu_count = self._task_gpu_count(task)
+        # Multi-GPU tasks have always been whole-GPU allocations. Keep that
+        # behavior for existing task records that predate ``exclusive``.
+        return gpu_count > 1
+
     def _task_timeout(self, task: dict) -> float | None:
         raw = task.get("timeout")
         if raw is None:
@@ -746,7 +772,9 @@ class Dispatcher:
             allocation.timeout_deadline = time.monotonic() + max(0.0, timeout - elapsed)
 
     def _reserve_recovered_allocation(self, allocation: Allocation) -> None:
-        exclusive = allocation.task.get("gpu_count", len(allocation.gpu_indices)) > 1
+        exclusive = self._task_requires_exclusive_gpus(
+            allocation.task, len(allocation.gpu_indices)
+        )
         for idx in allocation.gpu_indices:
             gpu = self.gpus[idx]
             if exclusive:
@@ -1586,11 +1614,11 @@ class Dispatcher:
                 self.log.warning("Task %s cascade-failed (%s).", task["id"], note)
 
     def _find_gpus_for_task(
-        self, gpu_count: int, exclude: set[int] = frozenset()
+        self, gpu_count: int, *, exclusive: bool, exclude: set[int] = frozenset()
     ) -> list[GPU] | None:
         """Return a deterministic GPU allocation for a task if one currently fits.
 
-        `exclude` holds GPUs draining for a blocked multi-GPU task; backfill
+        `exclude` holds GPUs draining for a blocked whole-GPU task; backfill
         must not land on them.
         """
         if gpu_count == 0:
@@ -1600,7 +1628,7 @@ class Dispatcher:
             g for g in self.gpus.values()
             if g.cooldown_until <= now and g.index not in exclude
         ]
-        if gpu_count == 1:
+        if gpu_count == 1 and not exclusive:
             candidates = [gpu for gpu in available if gpu.has_free_slot]
             if not candidates:
                 return None
@@ -1614,18 +1642,20 @@ class Dispatcher:
             return None
         return candidates[:gpu_count]
 
-    def _maybe_drain_for_task(self, task: dict, gpu_count: int, draining: set[int]) -> None:
-        """Anti-starvation: reserve GPUs for a multi-GPU task blocked too long.
+    def _maybe_drain_for_task(
+        self, task: dict, gpu_count: int, *, exclusive: bool, draining: set[int]
+    ) -> None:
+        """Anti-starvation: reserve GPUs for a blocked whole-GPU task.
 
-        Same-priority backfill normally wins over a multi-GPU task that cannot
-        fit, which can starve it forever under a steady stream of single-GPU
+        Same-priority backfill normally wins over a whole-GPU task that cannot
+        fit, which can starve it forever under a steady stream of shared-GPU
         work. Once the task has been ready-but-blocked for multi_gpu_drain_sec,
         the GPUs closest to idle are added to `draining` so this dispatch round
         stops backfilling them and they drain to fully idle.
         """
         task_id = task.get("id", "?")
         drain_after = self.config.get("multi_gpu_drain_sec", 0.0)
-        if gpu_count <= 1 or drain_after <= 0:
+        if not exclusive or drain_after <= 0:
             return
         if gpu_count > len(self.gpus):
             return   # can never fit; draining would deadlock the whole pool
@@ -1642,9 +1672,9 @@ class Dispatcher:
         if task_id not in self._drain_announced:
             self._drain_announced.add(task_id)
             self.log.warning(
-                "Task %s (%d GPUs) blocked for %s; draining GPU(s) %s for it "
+                "Exclusive task %s (%d GPU%s) blocked for %s; draining GPU(s) %s for it "
                 "(backfill suspended there).",
-                task_id, gpu_count,
+                task_id, gpu_count, "" if gpu_count == 1 else "s",
                 format_duration(now - blocked_since),
                 sorted(g.index for g in chosen),
             )
@@ -1662,7 +1692,7 @@ class Dispatcher:
     def _select_ready_task_and_gpus(self, done_ids: set) -> tuple[dict, list[GPU]] | None:
         """Pick a ready task that fits, allowing backfill only within one priority.
 
-        Backfill skips GPUs that are draining for a starving multi-GPU task
+        Backfill skips GPUs that are draining for a starving whole-GPU task
         (see _maybe_drain_for_task).
         """
         while True:
@@ -1680,13 +1710,18 @@ class Dispatcher:
                     failed_invalid = True
                     continue
 
-                gpus = self._find_gpus_for_task(gpu_count, exclude=draining)
+                exclusive = self._task_requires_exclusive_gpus(task, gpu_count)
+                gpus = self._find_gpus_for_task(
+                    gpu_count, exclusive=exclusive, exclude=draining
+                )
                 if gpus is not None:
                     self._blocked_since.pop(task["id"], None)
                     self._drain_announced.discard(task["id"])
                     return task, gpus
 
-                self._maybe_drain_for_task(task, gpu_count, draining)
+                self._maybe_drain_for_task(
+                    task, gpu_count, exclusive=exclusive, draining=draining
+                )
 
             if not failed_invalid:
                 return None
@@ -1732,7 +1767,9 @@ class Dispatcher:
                 self._request_warmup_stop(gpu)
 
     def _reserve_new_allocation(self, allocation: Allocation) -> None:
-        exclusive = len(allocation.gpu_indices) > 1
+        exclusive = self._task_requires_exclusive_gpus(
+            allocation.task, len(allocation.gpu_indices)
+        )
         for idx in allocation.gpu_indices:
             gpu = self.gpus[idx]
             if exclusive:

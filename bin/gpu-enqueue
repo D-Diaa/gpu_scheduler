@@ -5,7 +5,7 @@ gpu-enqueue — add a bash script to the GPU scheduler queue.
 Usage
 -----
   gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N]
-              [--gpus N | --cpu] [--timeout DUR] [--retries N] [--after ID]
+              [--gpus N | --cpu] [--exclusive] [--timeout DUR] [--retries N] [--after ID]
               [--array N|A-B] [--follow]
 
 Arguments
@@ -20,6 +20,8 @@ Arguments
                   Negative priorities are allowed (run before default tasks).
   --gpus N        Number of GPUs required by this task (default: 1).
   --cpu           Run without reserving a GPU or GPU scheduler slot.
+  --exclusive     Reserve every scheduler slot on each requested GPU. Useful
+                  for a single-GPU task when tasks_per_gpu is greater than 1.
   --timeout DUR   Kill the task if it runs longer than DUR
                   (seconds, or duration like 90s / 15m / 2h / 1h30m).
   --retries N     Auto-requeue the task up to N times if it exits nonzero
@@ -51,6 +53,9 @@ Examples
 
   # Request two GPUs for one task
   gpu-enqueue train_ddp.sh --gpus 2
+
+  # Give a single-GPU task the GPU to itself
+  gpu-enqueue memory_hungry_train.sh --exclusive
 
   # Run a CPU-only task through the same scheduler queue
   gpu-enqueue preprocess.sh --cpu
@@ -211,6 +216,9 @@ def main() -> None:
                           help="Number of GPUs required by this task. Default: 1.")
     resource.add_argument("--cpu", action="store_true",
                           help="Run without reserving a GPU or GPU scheduler slot.")
+    parser.add_argument("--exclusive", action="store_true",
+                        help="Reserve every scheduler slot on each requested GPU. "
+                             "Useful for one-GPU tasks when tasks-per-GPU is > 1.")
     parser.add_argument("--timeout", "-t", default=None, metavar="DUR",
                         help="Kill the task if it runs longer than DUR "
                              "(seconds or e.g. 90s, 15m, 2h, 1h30m).")
@@ -238,6 +246,8 @@ def main() -> None:
 
     if not args.cpu and gpu_count < 1:
         die("--gpus must be >= 1")
+    if args.cpu and args.exclusive:
+        die("--exclusive cannot be combined with --cpu")
 
     timeout_seconds = None
     if args.timeout is not None:
@@ -336,6 +346,8 @@ def main() -> None:
             "enqueue_time": (base_time + timedelta(microseconds=seq)).isoformat(),
             "gpu_count":    gpu_count,
         }
+        if args.exclusive:
+            task["exclusive"] = True
         if index is not None:
             task["array_index"] = index
         if args.cpu:

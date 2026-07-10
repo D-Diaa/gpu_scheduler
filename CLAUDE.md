@@ -59,7 +59,7 @@ an AI agent.  Read this before issuing any commands.
   "gpu_ready_free_frac": 0.90,      // required free VRAM before first task on an idle GPU
   "gpu_ready_timeout":  30.0,       // max seconds to wait for warmup memory to release
   "metrics_interval":   10.0,       // seconds between nvidia-smi telemetry samples; 0 disables
-  "multi_gpu_drain_sec": 600.0      // blocked multi-GPU task waits this long before GPUs drain for it; 0 disables
+  "multi_gpu_drain_sec": 600.0      // blocked whole-GPU task waits this long before GPUs drain for it; 0 disables
 }
 ```
 
@@ -147,7 +147,7 @@ gpu-scheduler init --gpus 0,1 --no-warmup
 # Tune the idle-GPU readiness check
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 
-# Tune multi-GPU anti-starvation draining (duration or 'off')
+# Tune whole-GPU anti-starvation draining (duration or 'off')
 gpu-scheduler init --gpus 0,1 --drain-after 5m
 
 # Start daemon (background)
@@ -204,6 +204,9 @@ gpu-enqueue batch_sweep.sh --priority 10
 # Request two GPUs for one task
 gpu-enqueue train_ddp.sh --gpus 2
 
+# Reserve a whole GPU for a single-GPU task
+gpu-enqueue memory_hungry_train.sh --exclusive
+
 # Run a CPU-only task through the scheduler queue
 gpu-enqueue preprocess.sh --cpu
 
@@ -232,11 +235,12 @@ dependency fails or is deleted, queued dependents are cascade-failed.
 
 `--gpus N` stores `gpu_count=N` on the queued task. `N=1` is the default. A
 multi-GPU task runs only when `N` managed GPUs are fully idle and then occupies
-all slots on those GPUs. If the earliest ready task at a priority cannot fit,
-later tasks at the same priority may backfill; lower-priority tasks cannot.
-Anti-starvation: once a ready multi-GPU task has been blocked for
-`multi_gpu_drain_sec` (default 600 s), the GPUs closest to idle stop accepting
-backfill and drain so it can launch.
+all slots on those GPUs. `--exclusive` gives a single-GPU task the same
+whole-GPU allocation, reserving every slot on its GPU. If the earliest ready
+task at a priority cannot fit, later tasks at the same priority may backfill;
+lower-priority tasks cannot. Anti-starvation: once a ready whole-GPU task has
+been blocked for `multi_gpu_drain_sec` (default 600 s), the GPUs closest to idle
+stop accepting backfill and drain so it can launch.
 
 `--array N` enqueues N independent tasks (indices 0..N-1; `--array A-B` is an
 inclusive range). Each subtask shares the script, priority, GPU count, timeout,

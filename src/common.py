@@ -61,10 +61,10 @@ DEFAULT_CONFIG = {
     # Seconds between nvidia-smi samples used to record per-task GPU telemetry
     # (peak memory / average utilization) into done/failed task JSON. 0 disables.
     "metrics_interval":    10.0,
-    # Anti-starvation: once a ready multi-GPU task has been blocked this many
+    # Anti-starvation: once a ready whole-GPU task has been blocked this many
     # seconds, the GPUs it needs stop accepting same-priority backfill and
     # drain to idle so the task can launch. 0 disables draining (a multi-GPU
-    # task can then starve indefinitely behind a stream of single-GPU tasks).
+    # or --exclusive task can then starve behind shared-GPU tasks).
     "multi_gpu_drain_sec": 600.0,
 }
 
@@ -355,6 +355,7 @@ QUEUE_TASK_KEYS = (
     "depends_on",
     "gpu_count",
     "cpu",
+    "exclusive",
     "timeout",
     "max_retries",
     "attempt",

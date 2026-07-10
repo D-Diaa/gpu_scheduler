@@ -153,7 +153,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         return json.loads((self.sched / state / f"{task_id}.json").read_text())
 
     def test_restart_recovers_live_task_before_dispatching_more_work(self):
-        self.write_config(tasks_per_gpu=1)
+        self.write_config(tasks_per_gpu=2)
         first = self.write_script(
             "first.sh",
             'printf start > first.started\nsleep 1.2\nprintf done > first.done\n',
@@ -164,7 +164,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         )
 
         d1 = self.start_dispatcher()
-        first_id = self.run_cli("gpu-enqueue", first).stdout.strip()
+        first_id = self.run_cli("gpu-enqueue", first, "--exclusive").stdout.strip()
         self.wait_for(lambda: (self.sched / "running" / f"{first_id}.json").exists())
         self.stop_dispatcher(d1)
 
@@ -211,13 +211,18 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         default_id = self.run_cli("gpu-enqueue", script).stdout.strip()
         two_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
+        exclusive_id = self.run_cli("gpu-enqueue", script, "--exclusive").stdout.strip()
         cpu_id = self.run_cli("gpu-enqueue", script, "--cpu").stdout.strip()
         invalid = self.run_cli("gpu-enqueue", script, "--gpus", "0", check=False)
         oversized = self.run_cli("gpu-enqueue", script, "--gpus", "3", check=False)
         mixed = self.run_cli("gpu-enqueue", script, "--cpu", "--gpus", "1", check=False)
+        exclusive_cpu = self.run_cli("gpu-enqueue", script, "--cpu", "--exclusive", check=False)
 
         self.assertEqual(self.task_json("queue", default_id)["gpu_count"], 1)
         self.assertEqual(self.task_json("queue", two_id)["gpu_count"], 2)
+        exclusive_task = self.task_json("queue", exclusive_id)
+        self.assertEqual(exclusive_task["gpu_count"], 1)
+        self.assertTrue(exclusive_task["exclusive"])
         cpu_task = self.task_json("queue", cpu_id)
         self.assertTrue(cpu_task["cpu"])
         self.assertEqual(cpu_task["gpu_count"], 0)
@@ -227,6 +232,8 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertIn("exceeds the managed GPU pool", oversized.stderr)
         self.assertNotEqual(mixed.returncode, 0)
         self.assertIn("not allowed with argument", mixed.stderr)
+        self.assertNotEqual(exclusive_cpu.returncode, 0)
+        self.assertIn("--exclusive cannot be combined with --cpu", exclusive_cpu.stderr)
 
     def test_cpu_task_runs_without_gpu_assignment_or_slots(self):
         self.write_config(gpu_indices=[])
@@ -312,6 +319,46 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertEqual(env_lines, ["cuda=0,1", "indices=0,1", "count=2", "index=0"])
         self.wait_for(lambda: (self.sched / "done" / f"{multi_id}.json").exists(), timeout=4)
         self.wait_for(lambda: (self.sched / "done" / f"{single_id}.json").exists(), timeout=4)
+        self.stop_dispatcher(d)
+
+    def test_single_gpu_exclusive_task_reserves_all_slots(self):
+        self.write_config(tasks_per_gpu=2)
+        exclusive = self.write_script(
+            "exclusive.sh", "printf start > exclusive.started\nsleep 0.7\n"
+        )
+        shared = self.write_script("shared.sh", "printf start > shared.started\n")
+
+        d = self.start_dispatcher()
+        exclusive_id = self.run_cli("gpu-enqueue", exclusive, "--exclusive").stdout.strip()
+        self.wait_for(lambda: (self.sched / "running" / f"{exclusive_id}.json").exists())
+
+        running = self.task_json("running", exclusive_id)
+        self.assertTrue(running["exclusive"])
+        self.assertEqual(running["gpu_indices"], [0])
+        status = json.loads(self.run_cli("gpu-status", "--json").stdout)
+        self.assertEqual(status["slots"], {"total": 2, "used": 2, "free": 0})
+
+        # A live capacity increase must not open a shareable slot beside an
+        # already-running exclusive task.
+        self.write_config(tasks_per_gpu=3)
+        os.kill(d.pid, signal.SIGHUP)
+
+        def dispatcher_reloaded_slots():
+            log = self.sched / "dispatcher.log"
+            return log.exists() and "tasks_per_gpu updated: 2 → 3" in log.read_text()
+
+        self.wait_for(dispatcher_reloaded_slots)
+        status = json.loads(self.run_cli("gpu-status", "--json").stdout)
+        self.assertEqual(status["slots"], {"total": 3, "used": 3, "free": 0})
+
+        shared_id = self.run_cli("gpu-enqueue", shared).stdout.strip()
+        time.sleep(0.2)
+        self.assertFalse((self.work / "shared.started").exists())
+        self.assertTrue((self.sched / "queue" / f"{shared_id}.json").exists())
+
+        self.wait_for(lambda: (self.work / "shared.started").exists(), timeout=4)
+        self.wait_for(lambda: (self.sched / "done" / f"{exclusive_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: (self.sched / "done" / f"{shared_id}.json").exists(), timeout=4)
         self.stop_dispatcher(d)
 
     def test_same_priority_backfill_but_not_lower_priority(self):

@@ -183,7 +183,7 @@ def _task_slot_usage(task: dict, tasks_per_gpu: int) -> int:
         return 0
     indices = _task_gpu_indices(task)
     count = max(_task_gpu_count(task), len(indices), 1)
-    return count * tasks_per_gpu if count > 1 else 1
+    return count * tasks_per_gpu if count > 1 or task.get("exclusive") is True else 1
 
 
 def _used_slots(tasks: list[dict], tasks_per_gpu: int) -> int:
@@ -196,7 +196,10 @@ def _slots_by_gpu(tasks: list[dict], tasks_per_gpu: int) -> dict[int, int]:
         indices = _task_gpu_indices(task)
         if not indices:
             continue
-        usage = tasks_per_gpu if max(_task_gpu_count(task), len(indices)) > 1 else 1
+        usage = tasks_per_gpu if (
+            max(_task_gpu_count(task), len(indices)) > 1
+            or task.get("exclusive") is True
+        ) else 1
         for idx in indices:
             by_gpu[idx] += usage
     return by_gpu
