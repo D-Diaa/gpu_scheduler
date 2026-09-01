@@ -374,11 +374,16 @@ gpu-status --json
 compute utilization and memory bars (color-coded: green=busy, yellow=warmup
 running, dim=idle), a utilization sparkline history, and activity label
 (busy/warm/idle). Grouped task lists for running, queued, completed, and failed
-tasks. Navigation: Up/Down or `j`/`k` to select; Left/Right to jump sections;
-PgUp/PgDn to page. Enter or Space tails the selected task log; Enter or Space
-again returns. `r` retries a failed task, `d` defers a running task, `x` kills
-a queued or running task, `p` edits a queued task's priority, `P` toggles
-pause/resume dispatching. Queue rows waiting on dependencies are highlighted;
+tasks. Queue, completed, and failed sections show 10 rows by default while
+preserving their full counts; `e` expands or collapses the selected section,
+and full completed/failed history is loaded in the background only when
+expanded. `--queue` starts with the queue expanded, while `--done` and
+`--failed` customize the collapsed history limits. Navigation: Up/Down or
+`j`/`k` to select; Left/Right to jump sections; PgUp/PgDn to page. Enter or
+Space tails the selected task log; Enter or Space again returns. `r` retries a
+failed task, `d` defers a running task, `x` kills a queued or running task, `p`
+edits a queued task's priority, and `P` toggles pause/resume dispatching. Queue
+rows waiting on dependencies are highlighted;
 other queued rows are neutral. The log view shows scheduler-provided environment
 variables, task-specific env vars, timeout, and retry attempt count. Snapshot
 loading and task actions run on background threads so cursor movement stays

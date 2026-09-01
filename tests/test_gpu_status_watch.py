@@ -126,6 +126,57 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIsNone(failed[3]["gpu_util"])
         self.assertIsNone(failed[3]["mem_free"])
 
+    def test_snapshot_worker_keeps_previous_metrics_while_refreshing(self):
+        worker = self.status._SnapshotWorker(10, 10)
+        worker._metrics = {
+            0: {
+                "index": 0,
+                "gpu_util": 42,
+                "mem_used": 1024,
+                "mem_total": 8192,
+                "mem_free": 7168,
+            },
+        }
+        observed_during_query = []
+        original_load = self.status._load_status_snapshot
+        original_query = self.status._query_gpu_metrics
+
+        def fake_load(**_kwargs):
+            return {
+                "config": {"gpu_indices": [0], "poll_interval": 1.0},
+                "gpu_metrics": {},
+            }
+
+        def fake_query(_gpus):
+            observed_during_query.append(
+                worker.latest()["gpu_metrics"][0]["gpu_util"]
+            )
+            worker.stop()
+            return {
+                0: {
+                    "index": 0,
+                    "gpu_util": 43,
+                    "mem_used": 1024,
+                    "mem_total": 8192,
+                    "mem_free": 7168,
+                },
+            }
+
+        self.status._load_status_snapshot = fake_load
+        self.status._query_gpu_metrics = fake_query
+        try:
+            worker.start()
+            worker.join(timeout=2.0)
+        finally:
+            worker.stop()
+            worker.join(timeout=2.0)
+            self.status._load_status_snapshot = original_load
+            self.status._query_gpu_metrics = original_query
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(observed_during_query, [42])
+        self.assertEqual(worker.latest()["gpu_metrics"][0]["gpu_util"], 43)
+
     def test_read_log_tail_handles_missing_large_and_invalid_utf8_logs(self):
         exists, lines, path = self.status._read_log_tail("missing")
         self.assertFalse(exists)
@@ -175,6 +226,81 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         all_history = self.status._load_status_snapshot(done_limit=None, failed_limit=None)
         self.assertEqual([t["id"] for t in all_history["done"]], ["done_new", "done_old"])
         self.assertEqual([t["id"] for t in all_history["failed"]], ["failed_new", "failed_old"])
+
+    def test_watch_defaults_to_ten_rows_per_bounded_section_and_expands(self):
+        self.write_config()
+        for index in range(12):
+            stamp = f"2026-06-06T00:{index:02d}:00+00:00"
+            self.write_task(
+                "queue",
+                f"queue_{index:02d}",
+                priority=0,
+                enqueue_time=stamp,
+            )
+            self.write_task(
+                "done",
+                f"done_{index:02d}",
+                end_time=stamp,
+                returncode=0,
+            )
+            self.write_task(
+                "failed",
+                f"failed_{index:02d}",
+                end_time=stamp,
+                returncode=1,
+            )
+
+        self.assertEqual(self.status._watch_history_limit(None), 10)
+        snapshot = self.status._load_status_snapshot(done_limit=10, failed_limit=10)
+        rows = self.status._watch_task_rows(snapshot)
+        tasks = self.status._selectable_rows(rows)
+        self.assertEqual(sum(row["state"] == "queue" for row in tasks), 10)
+        self.assertEqual(sum(row["state"] == "done" for row in tasks), 10)
+        self.assertEqual(sum(row["state"] == "failed" for row in tasks), 10)
+        self.assertEqual(snapshot["counts"], {
+            "running": 0,
+            "queue": 12,
+            "done": 12,
+            "failed": 12,
+        })
+        headers = [row["label"] for row in rows if row["kind"] == "header"]
+        self.assertIn("Queue (12) — showing 10/12, e: show all", headers)
+        self.assertIn("Done (12) — showing 10/12, e: show all", headers)
+        self.assertIn("Failed (12) — showing 10/12, e: show all", headers)
+
+        state = self.status._WatchState()
+        state.snapshot = snapshot
+        state.selected_task_id = "queue_00"
+        self.assertEqual(self.status._watch_toggle_selected_section(state), "queue")
+        expanded = self.status._watch_rows_for_state(snapshot, state)
+        expanded_tasks = self.status._selectable_rows(expanded)
+        self.assertEqual(sum(row["state"] == "queue" for row in expanded_tasks), 12)
+
+    def test_recent_history_loader_only_parses_a_bounded_candidate_window(self):
+        base_mtime_ns = 1_800_000_000_000_000_000
+        for index in range(100):
+            self.write_task(
+                "done",
+                f"done_{index:03d}",
+                end_time=f"2026-06-06T00:{index // 60:02d}:{index % 60:02d}+00:00",
+                returncode=0,
+            )
+            path = self.sched / "done" / f"done_{index:03d}.json"
+            mtime_ns = base_mtime_ns + index
+            os.utime(path, ns=(mtime_ns, mtime_ns))
+
+        cache = self.status.TaskDirCache()
+        tasks, total, _ids = cache.list_recent_tasks(self.sched / "done", 10)
+
+        self.assertEqual(total, 100)
+        self.assertEqual(len(tasks), 10)
+        cached_done = [path for path in cache._cache if str(self.sched / "done") in path]
+        self.assertEqual(len(cached_done), 10)
+
+        cache.list_recent_tasks(self.sched / "done", None)
+        self.assertEqual(len(cache._cache), 100)
+        cache.list_recent_tasks(self.sched / "done", 10)
+        self.assertEqual(len(cache._cache), 10)
 
     def test_watch_snapshot_counts_multi_gpu_exclusive_slots(self):
         self.write_config()
@@ -469,6 +595,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertFalse([line for line in no_metrics if line.startswith("Resources:")])
 
     def test_watch_help_advertises_task_actions(self):
+        self.assertIn("e: expand", self.status.WATCH_LIST_HELP)
         self.assertIn("r: retry", self.status.WATCH_LIST_HELP)
         self.assertIn("d: defer", self.status.WATCH_LIST_HELP)
         self.assertIn("x: kill", self.status.WATCH_LIST_HELP)

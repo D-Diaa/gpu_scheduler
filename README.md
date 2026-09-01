@@ -297,7 +297,11 @@ gpu-status --json
 bars for each managed GPU (color-coded by activity: green=busy, yellow=warm/idle
 warmup running, dim=idle), a per-GPU utilization sparkline history, scheduler
 slot usage, and grouped task lists for running, queued, completed, and failed
-tasks. Use Up/Down or `j`/`k` to move, Left/Right to jump between sections,
+tasks. Queue, completed, and failed sections show 10 tasks by default while
+retaining their full counts; press `e` on a task to expand or collapse its
+section (`--queue` starts with the queue expanded, and `--done`/`--failed`
+customize the collapsed history limits). Use Up/Down or `j`/`k` to move,
+Left/Right to jump between sections,
 Enter or Space to tail the selected task log, Enter or Space again to return,
 `r` to retry a selected failed task, `d` to defer a selected running task,
 `x` to kill a selected queued or running task, `p` to edit a selected queued
@@ -305,7 +309,9 @@ task's priority, `P` to toggle pause/resume dispatching, and `q` or Esc to
 quit. Queue rows waiting on dependencies are highlighted; other queued rows are
 left neutral. The log view shows the scheduler-provided environment,
 task-specific env vars, timeout, and retry attempt count. Snapshot loading and
-task actions run on background threads so cursor movement stays instant.
+task actions run on background threads so cursor movement stays instant. The
+bounded view parses only a small recent-history window; expanding a completed
+or failed section loads its full history in the background.
 
 The JSON output is intended for scripting.
 

@@ -5,6 +5,7 @@ All components import from here so that paths are defined in one place.
 """
 
 import fcntl
+import heapq
 import json
 import os
 import re
@@ -265,38 +266,159 @@ class TaskDirCache:
 
     def __init__(self):
         self._cache: dict[str, tuple[int, int, dict]] = {}
+        # Finished-task directories are append-mostly.  Cache their lightweight
+        # directory index so a status refresh does not stat thousands of old
+        # records again when nothing has changed.
+        self._dir_cache: dict[
+            str,
+            tuple[tuple[int, int, int], list[tuple[str, str, int, int]]],
+        ] = {}
+
+    @staticmethod
+    def _directory_signature(directory: Path) -> tuple[int, int, int] | None:
+        try:
+            st = directory.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    def _scan_entries(
+        self,
+        directory: Path,
+        *,
+        allow_cached_index: bool,
+    ) -> list[tuple[str, str, int, int]]:
+        directory_key = str(directory)
+        signature_before = self._directory_signature(directory)
+        cached_dir = self._dir_cache.get(directory_key)
+        if (
+            allow_cached_index
+            and signature_before is not None
+            and cached_dir
+            and cached_dir[0] == signature_before
+        ):
+            return cached_dir[1]
+
+        entries: list[tuple[str, str, int, int]] = []
+        seen: set[str] = set()
+        prefix = directory_key + os.sep
+        try:
+            scanned = os.scandir(directory)
+        except OSError:
+            self._dir_cache.pop(directory_key, None)
+            return entries
+        with scanned:
+            for entry in scanned:
+                if not entry.name.endswith(".json") or entry.name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                seen.add(entry.path)
+                entries.append((entry.path, entry.name, st.st_mtime_ns, st.st_size))
+
+        # Evict parsed records for files deleted from this directory.
+        for key in [k for k in self._cache if k.startswith(prefix) and k not in seen]:
+            del self._cache[key]
+
+        signature_after = self._directory_signature(directory)
+        if signature_before is not None and signature_before == signature_after:
+            self._dir_cache[directory_key] = (signature_after, entries)
+        else:
+            # A writer changed the directory during the scan.  Return this
+            # best-effort view but force the next refresh to rescan it.
+            self._dir_cache.pop(directory_key, None)
+        return entries
+
+    def _read_entry(self, entry: tuple[str, str, int, int]) -> dict | None:
+        path, _name, mtime_ns, size = entry
+        cached = self._cache.get(path)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            task = cached[2]
+        else:
+            task = read_task(Path(path))
+            if not task or "id" not in task:
+                return None
+            self._cache[path] = (mtime_ns, size, task)
+        result = dict(task)
+        result["_path"] = Path(path)
+        return result
 
     def list_tasks(self, directory: Path) -> list[dict]:
         tasks: list[dict] = []
-        seen: set[str] = set()
-        prefix = str(directory) + os.sep
-        try:
-            entries = list(os.scandir(directory))
-        except OSError:
-            return tasks
-        for entry in entries:
-            if not entry.name.endswith(".json") or entry.name.startswith("."):
-                continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            seen.add(entry.path)
-            cached = self._cache.get(entry.path)
-            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                task = cached[2]
-            else:
-                task = read_task(Path(entry.path))
-                if not task or "id" not in task:
-                    continue
-                self._cache[entry.path] = (st.st_mtime_ns, st.st_size, task)
-            t = dict(task)
-            t["_path"] = Path(entry.path)
-            tasks.append(t)
-        # Evict entries for files deleted from this directory.
-        for key in [k for k in self._cache if k.startswith(prefix) and k not in seen]:
-            del self._cache[key]
+        # Mutable state directories need fresh per-file stats so in-place edits
+        # (for example a priority change) are detected even if the directory's
+        # own mtime did not change.
+        for entry in self._scan_entries(directory, allow_cached_index=False):
+            task = self._read_entry(entry)
+            if task is not None:
+                tasks.append(task)
         return tasks
+
+    def list_recent_tasks(
+        self,
+        directory: Path,
+        limit: int | None,
+        *,
+        time_field: str = "end_time",
+        include_ids: bool = False,
+    ) -> tuple[list[dict], int, set[str]]:
+        """Return recent append-only records without parsing the whole directory.
+
+        Finished records are written when a task ends, so file mtime is a cheap
+        candidate index for the newest records.  Only those candidates are
+        parsed and ordered by the authoritative task timestamp.  The returned
+        count always covers every JSON record; IDs are collected only when a
+        caller needs dependency resolution.
+        """
+        entries = self._scan_entries(directory, allow_cached_index=True)
+        total = len(entries)
+        ids = {
+            name[:-5] for _path, name, _mtime, _size in entries
+        } if include_ids else set()
+
+        if limit is not None:
+            if limit <= 0:
+                candidates = []
+            else:
+                candidates = heapq.nlargest(
+                    limit,
+                    entries,
+                    key=lambda item: (item[2], item[1]),
+                )
+                if candidates:
+                    # Files completed in the same filesystem timestamp tick
+                    # are common in arrays.  Parse every record tied at the
+                    # boundary so embedded end_time remains authoritative.
+                    cutoff_mtime = min(item[2] for item in candidates)
+                    selected_paths = {item[0] for item in candidates}
+                    candidates.extend(
+                        item for item in entries
+                        if item[2] == cutoff_mtime and item[0] not in selected_paths
+                    )
+        else:
+            candidates = entries
+
+        tasks = []
+        for entry in candidates:
+            task = self._read_entry(entry)
+            if task is not None:
+                tasks.append(task)
+        tasks.sort(
+            key=lambda task: (task.get(time_field, ""), task.get("id", "")),
+            reverse=True,
+        )
+        if limit is not None:
+            tasks = tasks[:max(0, limit)]
+            keep_paths = {entry[0] for entry in candidates}
+            prefix = str(directory) + os.sep
+            for path in [
+                path for path in self._cache
+                if path.startswith(prefix) and path not in keep_paths
+            ]:
+                del self._cache[path]
+        return tasks, total, ids
 
 def sorted_queue(tasks: list[dict]) -> list[dict]:
     """Sort tasks FIFO within each priority bucket (lower priority int = runs first).

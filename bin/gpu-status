@@ -8,13 +8,13 @@ and recent completions.
 Usage
 -----
   gpu-status [--queue] [--done N] [--failed N] [--json]
-  gpu-status --watch [--done N] [--failed N]
+  gpu-status --watch [--queue] [--done N] [--failed N]
 
 Options
 -------
-  --queue        Show full pending queue details.
-  --done N       Show N most recent completed tasks (default: 5; all in watch).
-  --failed N     Show N most recent failed tasks (default: 5; all in watch).
+  --queue        Show full queue details (starts expanded in watch).
+  --done N       Show N most recent completed tasks (default: 5; 10 in watch).
+  --failed N     Show N most recent failed tasks (default: 5; 10 in watch).
   --json         Emit machine-readable JSON.
   --watch        Open a persistent interactive terminal display.
 
@@ -43,7 +43,7 @@ sys.path.insert(0, str(_LIB))
 from common import (
     SCHEDULER_HOME, QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR,
     load_config, validate_config, is_dispatcher_running, read_dispatcher_pid,
-    list_tasks, sorted_queue, task_ids_in, task_ids_in_all_state_dirs,
+    list_tasks, sorted_queue,
     retry_failed_task, set_queued_task_priority, preempt_running_task_direct,
     kill_task_direct,
     is_cpu_task, is_paused, set_paused, format_duration,
@@ -62,10 +62,11 @@ LOG_TAIL_BYTES = 256 * 1024
 LOG_TAIL_LINES = 5000
 WATCH_LIST_HELP = (
     "Up/Down/j/k: select  Left/Right: section  Enter/Space: log  "
-    "r: retry  d: defer  x: kill  p: priority  P: pause/resume  q/Esc: quit"
+    "e: expand  r: retry  d: defer  x: kill  p: priority  P: pause/resume  q/Esc: quit"
 )
 WATCH_LOG_HELP = "Enter/Space: back  PgUp/PgDn: scroll  End: follow  q/Esc: quit"
 GPU_HISTORY_LEN = 60
+WATCH_SECTION_LIMIT = 10
 
 
 def _age(iso: str) -> str:
@@ -235,8 +236,24 @@ def _load_status_snapshot(
 
     rtasks = sorted(_TASK_CACHE.list_tasks(RUNNING_DIR), key=_running_sort_key)
     qtasks = sorted_queue(_TASK_CACHE.list_tasks(QUEUE_DIR))
-    dtasks = sorted(_TASK_CACHE.list_tasks(DONE_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
-    ftasks = sorted(_TASK_CACHE.list_tasks(FAILED_DIR), key=lambda t: t.get("end_time", ""), reverse=True)
+    needs_dependency_ids = any(task.get("depends_on") for task in qtasks)
+    dtasks, done_count, done_ids = _TASK_CACHE.list_recent_tasks(
+        DONE_DIR,
+        done_limit,
+        include_ids=needs_dependency_ids,
+    )
+    ftasks, failed_count, failed_ids = _TASK_CACHE.list_recent_tasks(
+        FAILED_DIR,
+        failed_limit,
+        include_ids=needs_dependency_ids,
+    )
+    if needs_dependency_ids:
+        known_ids = done_ids | failed_ids
+        known_ids.update(task.get("id", "") for task in qtasks)
+        known_ids.update(task.get("id", "") for task in rtasks)
+        known_ids.discard("")
+    else:
+        known_ids = set()
 
     gpus = cfg.get("gpu_indices", [])
     tpg = cfg.get("tasks_per_gpu", 1)
@@ -260,11 +277,17 @@ def _load_status_snapshot(
         },
         "queue": qtasks,
         "running": rtasks,
-        "done": _limited(dtasks, done_limit),
-        "failed": _limited(ftasks, failed_limit),
-        "done_ids": task_ids_in(DONE_DIR),
-        "failed_ids": task_ids_in(FAILED_DIR),
-        "known_ids": task_ids_in_all_state_dirs(),
+        "done": dtasks,
+        "failed": ftasks,
+        "counts": {
+            "running": len(rtasks),
+            "queue": len(qtasks),
+            "done": done_count,
+            "failed": failed_count,
+        },
+        "done_ids": done_ids,
+        "failed_ids": failed_ids,
+        "known_ids": known_ids,
         "gpu_metrics": gpu_metrics,
         "timestamp": datetime.now(tz=timezone.utc),
     }
@@ -528,8 +551,8 @@ def _read_log_tail(
     return True, lines[-max_lines:], log_path
 
 
-def _watch_history_limit(value: int | None) -> int | None:
-    return None if value is None else value
+def _watch_history_limit(value: int | None) -> int:
+    return WATCH_SECTION_LIMIT if value is None else value
 
 
 def _watch_refresh_interval(snapshot: dict) -> float:
@@ -691,11 +714,46 @@ def print_json_status() -> bool:
     return running
 
 
-def _watch_task_rows(snapshot: dict) -> list[dict]:
+def _watch_task_rows(
+    snapshot: dict,
+    *,
+    expanded_sections: set[str] | None = None,
+    section_limits: dict[str, int] | None = None,
+) -> list[dict]:
     rows: list[dict] = []
+    expanded_sections = expanded_sections or set()
+    section_limits = section_limits or {
+        "queue": WATCH_SECTION_LIMIT,
+        "done": WATCH_SECTION_LIMIT,
+        "failed": WATCH_SECTION_LIMIT,
+    }
+    counts = snapshot.get("counts") or {}
 
-    def add_header(label: str, count: int) -> None:
-        rows.append({"kind": "header", "label": f"{label} ({count})"})
+    def section_tasks(state_name: str) -> tuple[list[dict], int]:
+        tasks = snapshot[state_name]
+        total = counts.get(state_name, len(tasks))
+        if state_name == "running":
+            return tasks, total
+        limit = max(0, section_limits.get(state_name, WATCH_SECTION_LIMIT))
+        if state_name in expanded_sections:
+            return tasks, total
+        return tasks[:limit], total
+
+    def add_header(state_name: str, label: str, tasks: list[dict], total: int) -> None:
+        suffix = ""
+        if state_name != "running":
+            limit = max(0, section_limits.get(state_name, WATCH_SECTION_LIMIT))
+            expanded = state_name in expanded_sections
+            if expanded and len(tasks) < total:
+                suffix = f" — showing {len(tasks)}/{total}, loading all…"
+            elif expanded and total > limit:
+                suffix = " — all, e: collapse"
+            elif total > len(tasks):
+                suffix = f" — showing {len(tasks)}/{total}, e: show all"
+        rows.append({
+            "kind": "header",
+            "label": f"{label} ({total}){suffix}",
+        })
 
     def add_task(state: str, task: dict, text: str) -> None:
         rows.append({
@@ -706,8 +764,8 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
             "text": text,
         })
 
-    running = snapshot["running"]
-    add_header("Running", len(running))
+    running, running_count = section_tasks("running")
+    add_header("running", "Running", running, running_count)
     for task in running:
         extras = _task_retry_label(task)
         timeout_text = _task_timeout_label(task)
@@ -720,11 +778,11 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
             f"pid={task.get('pid', '?')}{extras}  {_task_name(task)}  {_age(task.get('start_time', ''))}",
         )
 
-    queue = snapshot["queue"]
+    queue, queue_count = section_tasks("queue")
     done_ids = snapshot["done_ids"]
     failed_ids = snapshot["failed_ids"]
     known_ids = snapshot["known_ids"]
-    add_header("Queue", len(queue))
+    add_header("queue", "Queue", queue, queue_count)
     for task in queue:
         prio = task.get("priority", 0)
         dep = _queue_dep_label(task, done_ids, failed_ids, known_ids)
@@ -738,8 +796,8 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
             f"{_task_name(task)}  {_age(task.get('enqueue_time', ''))}{dep_text}",
         )
 
-    done = snapshot["done"]
-    add_header("Done", len(done))
+    done, done_count = section_tasks("done")
+    add_header("done", "Done", done, done_count)
     for task in done:
         add_task(
             "done",
@@ -747,8 +805,8 @@ def _watch_task_rows(snapshot: dict) -> list[dict]:
             f"DONE {task.get('id', '?')}  {_task_name(task)}  {_age(task.get('end_time', ''))}",
         )
 
-    failed = snapshot["failed"]
-    add_header("Failed", len(failed))
+    failed, failed_count = section_tasks("failed")
+    add_header("failed", "Failed", failed, failed_count)
     for task in failed:
         note = task.get("failure_note", "")
         note_text = f"  {note}" if note else ""
@@ -791,7 +849,12 @@ def _sync_watch_selection(state, rows: list[dict]) -> None:
 
 
 class _WatchState:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        section_limits: dict[str, int] | None = None,
+        expanded_sections: set[str] | None = None,
+    ) -> None:
         self.mode = "list"
         self.selected_index = 0
         self.selected_task_id: str | None = None
@@ -805,6 +868,21 @@ class _WatchState:
         self.message = ""
         self.message_attr = "muted"
         self.message_until = 0.0
+        self.section_limits = {
+            "queue": WATCH_SECTION_LIMIT,
+            "done": WATCH_SECTION_LIMIT,
+            "failed": WATCH_SECTION_LIMIT,
+            **(section_limits or {}),
+        }
+        self.expanded_sections = set(expanded_sections or set())
+
+
+def _watch_rows_for_state(snapshot: dict, state: _WatchState) -> list[dict]:
+    return _watch_task_rows(
+        snapshot,
+        expanded_sections=state.expanded_sections,
+        section_limits=state.section_limits,
+    )
 
 
 def _set_watch_message(state: _WatchState, message: str, attr: str = "muted", ttl: float = 4.0) -> None:
@@ -945,7 +1023,7 @@ def _draw_watch_message(screen, height: int, width: int, state: _WatchState, att
 
 
 def _draw_list_view(screen, snapshot: dict, state: _WatchState, attrs: dict, start_y: int, height: int, width: int) -> None:
-    rows = _watch_task_rows(snapshot)
+    rows = _watch_rows_for_state(snapshot, state)
     _sync_watch_selection(state, rows)
     display_idx = _selected_display_index(rows, state.selected_task_id)
     visible_height = max(1, height - start_y - 2)
@@ -1077,12 +1155,37 @@ def _jump_section(state: _WatchState, rows: list[dict], direction: int) -> None:
 def _selected_watch_row(snapshot: dict, state: _WatchState) -> dict | None:
     if snapshot is None:
         return None
-    rows = _watch_task_rows(snapshot)
+    rows = _watch_rows_for_state(snapshot, state)
     _sync_watch_selection(state, rows)
     for row in _selectable_rows(rows):
         if row.get("id") == state.selected_task_id:
             return row
     return None
+
+
+def _watch_toggle_selected_section(state: _WatchState) -> str | None:
+    """Expand/collapse the selected bounded section; return its state name."""
+    if state.snapshot is None:
+        return None
+    row = _selected_watch_row(state.snapshot, state)
+    section = row.get("state") if row else None
+    if section not in {"queue", "done", "failed"}:
+        _set_watch_message(state, "Running tasks are always shown in full.", "muted")
+        return None
+
+    if section in state.expanded_sections:
+        state.expanded_sections.remove(section)
+        limit = max(0, state.section_limits[section])
+        visible = state.snapshot.get(section, [])[:limit]
+        if visible and state.selected_task_id not in {
+            task.get("id") for task in visible
+        }:
+            state.selected_task_id = visible[-1].get("id")
+        _set_watch_message(state, f"{section.title()} collapsed to {limit} tasks.", "muted")
+    else:
+        state.expanded_sections.add(section)
+        _set_watch_message(state, f"Expanding {section}…", "muted", ttl=20.0)
+    return section
 
 
 def _dispatcher_action(action: str, timeout: float = 10.0, **payload) -> dict | None:
@@ -1239,23 +1342,46 @@ class _SnapshotWorker(threading.Thread):
         self._wake = threading.Event()
         self._stopped = threading.Event()
         self._history: dict[int, deque] = {}
+        self._metrics: dict[int, dict] = {}
 
     def run(self) -> None:
         while not self._stopped.is_set():
             interval = 1.0
             try:
+                with self._lock:
+                    done_limit = self._done_limit
+                    failed_limit = self._failed_limit
                 snap = _load_status_snapshot(
-                    done_limit=self._done_limit,
-                    failed_limit=self._failed_limit,
-                    include_gpu_metrics=True,
+                    done_limit=done_limit,
+                    failed_limit=failed_limit,
+                    include_gpu_metrics=False,
                 )
-                for idx, metric in (snap.get("gpu_metrics") or {}).items():
-                    dq = self._history.setdefault(idx, deque(maxlen=GPU_HISTORY_LEN))
-                    dq.append(metric.get("gpu_util"))
-                snap["gpu_history"] = {idx: list(dq) for idx, dq in self._history.items()}
+                # Keep the previous sample visible while nvidia-smi collects
+                # the next one.  Without this, every refresh briefly renders
+                # unknown bars and makes the display flicker with question marks.
+                snap["gpu_metrics"] = dict(self._metrics)
+                snap["gpu_history"] = {
+                    idx: list(dq) for idx, dq in self._history.items()
+                }
+                # Publish disk state before invoking nvidia-smi so the first
+                # watch frame is not held up by a slow driver query.
                 with self._lock:
                     self._snapshot = snap
-                interval = _watch_refresh_interval(snap)
+
+                gpus = (snap.get("config") or {}).get("gpu_indices", [])
+                metrics = _query_gpu_metrics(gpus) if gpus else {}
+                self._metrics = metrics
+                for idx, metric in metrics.items():
+                    dq = self._history.setdefault(idx, deque(maxlen=GPU_HISTORY_LEN))
+                    dq.append(metric.get("gpu_util"))
+                enriched = dict(snap)
+                enriched["gpu_metrics"] = metrics
+                enriched["gpu_history"] = {
+                    idx: list(dq) for idx, dq in self._history.items()
+                }
+                with self._lock:
+                    self._snapshot = enriched
+                interval = _watch_refresh_interval(enriched)
             except Exception:
                 pass
             self._wake.wait(timeout=interval)
@@ -1267,6 +1393,12 @@ class _SnapshotWorker(threading.Thread):
 
     def force_refresh(self) -> None:
         self._wake.set()
+
+    def set_history_limits(self, done_limit: int | None, failed_limit: int | None) -> None:
+        with self._lock:
+            self._done_limit = done_limit
+            self._failed_limit = failed_limit
+        self.force_refresh()
 
     def stop(self) -> None:
         self._stopped.set()
@@ -1350,10 +1482,17 @@ def _watch_loop(screen, args) -> bool:
     screen.nodelay(False)
     screen.timeout(50)
     attrs = _curses_attrs(curses)
-    state = _WatchState()
 
     done_limit = _watch_history_limit(args.done)
     failed_limit = _watch_history_limit(args.failed)
+    state = _WatchState(
+        section_limits={
+            "queue": WATCH_SECTION_LIMIT,
+            "done": done_limit,
+            "failed": failed_limit,
+        },
+        expanded_sections={"queue"} if args.queue else set(),
+    )
 
     snapshot_worker = _SnapshotWorker(done_limit, failed_limit)
     snapshot_worker.start()
@@ -1428,7 +1567,7 @@ def _watch_loop(screen, args) -> bool:
                     state.log_follow = True
                 continue
 
-            rows = _watch_task_rows(state.snapshot)
+            rows = _watch_rows_for_state(state.snapshot, state)
             _sync_watch_selection(state, rows)
             page = max(1, height - start_y - 2)
             if key in (curses.KEY_DOWN, ord("j")):
@@ -1453,6 +1592,13 @@ def _watch_loop(screen, args) -> bool:
                     state.mode = "log"
                     state.log_follow = True
                     state.log_scroll = 0
+            elif key == ord("e"):
+                section = _watch_toggle_selected_section(state)
+                if section is not None:
+                    snapshot_worker.set_history_limits(
+                        None if "done" in state.expanded_sections else done_limit,
+                        None if "failed" in state.expanded_sections else failed_limit,
+                    )
             elif key == ord("r"):
                 run_action(_watch_retry_selected, state)
             elif key == ord("d"):
@@ -1495,9 +1641,9 @@ def main() -> None:
     parser.add_argument("--queue", action="store_true",
                         help="Show full queue (no truncation).")
     parser.add_argument("--done", type=int, default=None, metavar="N",
-                        help="Number of recent done tasks to show (default: 5; all in watch).")
+                        help="Number of recent done tasks to show (default: 5; 10 in watch).")
     parser.add_argument("--failed", type=int, default=None, metavar="N",
-                        help="Number of recent failed tasks to show (default: 5; all in watch).")
+                        help="Number of recent failed tasks to show (default: 5; 10 in watch).")
     parser.add_argument("--json", action="store_true",
                         help="Emit machine-readable JSON.")
     parser.add_argument("--watch", action="store_true",
