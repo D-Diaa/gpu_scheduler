@@ -1,44 +1,12 @@
 #!/usr/bin/env python3
 """
-gpu-enqueue — add a bash script to the GPU scheduler queue.
+gpu-enqueue — add a bash script to the GPU scheduler queue (SQLite v2).
 
 Usage
 -----
   gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N]
               [--gpus N | --cpu] [--exclusive] [--timeout DUR] [--retries N] [--after ID]
               [--array N|A-B] [--follow]
-
-Arguments
----------
-  SCRIPT          Path to a bash script.  Relative paths are resolved to
-                  absolute paths at enqueue time.
-  --workdir DIR   Working directory for the script (default: current directory).
-  --env KEY=VAL   Set an extra environment variable for the script.
-                  Repeatable.  CUDA_VISIBLE_DEVICES is set automatically
-                  by the dispatcher and should not be specified here.
-  --priority N    Integer priority; lower numbers run first (default: 0).
-                  Negative priorities are allowed (run before default tasks).
-  --gpus N        Number of GPUs required by this task (default: 1).
-  --cpu           Run without reserving a GPU or GPU scheduler slot.
-  --exclusive     Reserve every scheduler slot on each requested GPU. Useful
-                  for a single-GPU task when tasks_per_gpu is greater than 1.
-  --timeout DUR   Kill the task if it runs longer than DUR
-                  (seconds, or duration like 90s / 15m / 2h / 1h30m).
-  --retries N     Auto-requeue the task up to N times if it exits nonzero
-                  or times out (default: 0).
-  --array N|A-B   Enqueue a job array: N tasks (indices 0..N-1) or an inclusive
-                  index range A-B.  Each task gets GPU_SCHEDULER_ARRAY_INDEX
-                  and GPU_SCHEDULER_ARRAY_SIZE in its environment, and the
-                  literal token {i} in --env values is replaced by the index.
-                  Prints one task ID per line.  Not compatible with --follow.
-  --follow        Stay attached after enqueueing: stream the task's log to
-                  stdout until it finishes, then exit with the task's return
-                  code (status lines go to stderr). Ctrl-C detaches without
-                  stopping the task.
-
-Output
-------
-Prints the task ID on stdout.  The dispatcher dequeues it automatically.
 """
 
 import argparse
@@ -59,28 +27,20 @@ if str(_LIB) not in sys.path:
 from common import (
     BOLD,
     CYAN,
-    DONE_DIR,
-    FAILED_DIR,
     GREEN,
     GREY,
     LOGS_DIR,
-    QUEUE_DIR,
     RED,
-    RUNNING_DIR,
     YELLOW,
     __version__,
     colour,
     die,
     load_config,
     make_task_id,
+    open_store,
     parse_duration,
-    probe_task_state,
-    read_task,
-    resolve_task_id_prefix,
     signal_dispatcher,
-    task_ids_in_all_state_dirs,
     validate_config,
-    write_task,
 )
 
 
@@ -105,7 +65,6 @@ def follow_task(task_id: str) -> int:
         except OSError:
             return
         if size < offset:
-            # Log was truncated (e.g. manual retry); resume from start.
             offset = 0
         try:
             with open(log_path, "rb") as fh:
@@ -119,41 +78,40 @@ def follow_task(task_id: str) -> int:
             sys.stdout.buffer.flush()
 
     try:
-        while True:
-            raw_state = probe_task_state(task_id)
-            state = "finished" if raw_state in {"done", "failed"} else raw_state
+        with open_store() as store:
+            while True:
+                task = store.get_task(task_id)
+                raw_state = task["_state"] if task is not None else "gone"
+                state = "finished" if raw_state in {"done", "failed"} else raw_state
 
-            if state != last_state:
-                if state == "queue":
-                    _note(f"[{task_id}] waiting in queue …", GREY)
-                elif state == "running":
-                    task = read_task(RUNNING_DIR / f"{task_id}.json") or {}
-                    indices = task.get("gpu_indices") or []
-                    where = ("GPU " + ",".join(map(str, indices))) if indices else "CPU"
-                    _note(f"[{task_id}] started on {where}", CYAN)
-                last_state = state
+                if state != last_state:
+                    if state == "queue":
+                        _note(f"[{task_id}] waiting in queue …", GREY)
+                    elif state == "running" and task is not None:
+                        indices = task.get("gpu_indices") or []
+                        where = ("GPU " + ",".join(map(str, indices))) if indices else "CPU"
+                        _note(f"[{task_id}] started on {where}", CYAN)
+                    last_state = state
 
-            emit_new_log()
+                emit_new_log()
 
-            if state == "finished":
-                emit_new_log()   # drain anything written between checks
-                done = read_task(DONE_DIR / f"{task_id}.json")
-                if done is not None:
-                    _note(f"[{task_id}] done (rc=0)", GREEN, BOLD)
-                    return 0
-                failed = read_task(FAILED_DIR / f"{task_id}.json") or {}
-                rc = failed.get("returncode")
-                note = failed.get("failure_note", "")
-                suffix = f" [{note}]" if note else ""
-                _note(f"[{task_id}] FAILED (rc={rc if rc is not None else '-'}){suffix}", RED, BOLD)
-                if isinstance(rc, int) and 0 < rc < 256:
-                    return rc
-                return 1
-            if state == "gone":
-                _note(f"[{task_id}] task disappeared (deleted?)", RED, BOLD)
-                return 1
+                if state == "finished" and task is not None:
+                    emit_new_log()
+                    if raw_state == "done":
+                        _note(f"[{task_id}] done (rc=0)", GREEN, BOLD)
+                        return 0
+                    rc = task.get("returncode")
+                    note = task.get("failure_note", "")
+                    suffix = f" [{note}]" if note else ""
+                    _note(f"[{task_id}] FAILED (rc={rc if rc is not None else '-'}){suffix}", RED, BOLD)
+                    if isinstance(rc, int) and 0 < rc < 256:
+                        return rc
+                    return 1
+                if state == "gone":
+                    _note(f"[{task_id}] task disappeared (deleted?)", RED, BOLD)
+                    return 1
 
-            time.sleep(0.3)
+                time.sleep(0.25)
     except KeyboardInterrupt:
         _note(
             f"\n[{task_id}] detached — task continues; "
@@ -248,6 +206,8 @@ def main() -> None:
             die(str(exc))
     if args.retries < 0:
         die("--retries must be >= 0")
+
+    cfg = None
     try:
         cfg = validate_config(load_config())
         managed_gpu_count = len(cfg.get("gpu_indices", []))
@@ -259,19 +219,16 @@ def main() -> None:
     except (FileNotFoundError, ValueError):
         pass
 
-    # Resolve script path
     script = Path(args.script).resolve()
     if not script.exists():
         die(f"Script not found: {script}")
     if not script.is_file():
         die(f"Not a file: {script}")
 
-    # Resolve workdir
     workdir = Path(args.workdir).resolve() if args.workdir else Path.cwd()
     if not workdir.is_dir():
         die(f"Working directory not found: {workdir}")
 
-    # Parse --env entries
     env_dict: dict[str, str] = {}
     for entry in args.env:
         if "=" not in entry:
@@ -284,84 +241,80 @@ def main() -> None:
             die(f"{k} is managed by gpu-scheduler and cannot be set with --env")
         env_dict[k] = v
 
-    # Ensure queue directory exists (works even if dispatcher isn't running)
-    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Dependencies: --after may be repeated and/or comma-separated.
-    depends_on: list[str] = []
-    for entry in args.after:
-        for raw in [x.strip() for x in entry.split(",") if x.strip()]:
-            try:
-                depends_on.append(resolve_task_id_prefix(raw))
-            except LookupError:
-                die(f"--after dependency not found: {raw}")
-            except ValueError as exc:
-                die(str(exc))
-    depends_on = list(dict.fromkeys(depends_on))
-    for dep in depends_on:
-        if (FAILED_DIR / f"{dep}.json").exists():
-            print(colour(
-                f"warning: dependency {dep} has already failed — this task will be "
-                f"cascade-failed unless you `gpu-scheduler retry {dep}` first",
-                YELLOW), file=sys.stderr)
-
     array_indices: list[int | None] = [None]
     if args.array is not None:
         if args.follow:
             die("--follow cannot be combined with --array")
         array_indices = _parse_array_spec(args.array)
 
-    # Strictly increasing enqueue_time per array element keeps FIFO order
-    # aligned with array index.
-    base_time = datetime.now(tz=timezone.utc)
-    task_ids: list[str] = []
-    seen_ids: set[str] = task_ids_in_all_state_dirs()
-    for seq, index in enumerate(array_indices):
-        task_id = make_task_id()
-        while task_id in seen_ids:
+    with open_store(cfg=cfg) as store:
+        depends_on: list[str] = []
+        for entry in args.after:
+            for raw in [x.strip() for x in entry.split(",") if x.strip()]:
+                try:
+                    depends_on.append(store.resolve_task_id_prefix(raw))
+                except LookupError:
+                    die(f"--after dependency not found: {raw}")
+                except ValueError as exc:
+                    die(str(exc))
+        depends_on = list(dict.fromkeys(depends_on))
+        for dep in depends_on:
+            if store.get_task_state(dep) == "failed":
+                print(colour(
+                    f"warning: dependency {dep} has already failed — this task will be "
+                    f"cascade-failed unless you `gpu-scheduler retry {dep}` first",
+                    YELLOW), file=sys.stderr)
+
+        base_time = datetime.now(tz=timezone.utc)
+        seen_ids: set[str] = set()
+        tasks_to_insert: list[dict] = []
+        for seq, index in enumerate(array_indices):
             task_id = make_task_id()
-        seen_ids.add(task_id)
+            while task_id in seen_ids or store.task_exists(task_id):
+                task_id = make_task_id()
+            seen_ids.add(task_id)
 
-        env = dict(env_dict)
-        if index is not None:
-            env = {k: v.replace("{i}", str(index)) for k, v in env.items()}
-            env["GPU_SCHEDULER_ARRAY_INDEX"] = str(index)
-            env["GPU_SCHEDULER_ARRAY_SIZE"] = str(len(array_indices))
+            env = dict(env_dict)
+            if index is not None:
+                env = {k: v.replace("{i}", str(index)) for k, v in env.items()}
+                env["GPU_SCHEDULER_ARRAY_INDEX"] = str(index)
+                env["GPU_SCHEDULER_ARRAY_SIZE"] = str(len(array_indices))
 
-        task = {
-            "id":           task_id,
-            "script":       str(script),
-            "workdir":      str(workdir),
-            "env":          env,
-            "priority":     args.priority,
-            "enqueue_time": (base_time + timedelta(microseconds=seq)).isoformat(),
-            "gpu_count":    gpu_count,
-        }
-        if args.exclusive:
-            task["exclusive"] = True
-        if index is not None:
-            task["array_index"] = index
-        if args.cpu:
-            task["cpu"] = True
-        if depends_on:
-            task["depends_on"] = depends_on
-        if timeout_seconds is not None:
-            task["timeout"] = timeout_seconds
-        if args.retries > 0:
-            task["max_retries"] = args.retries
-        write_task(QUEUE_DIR, task)
-        task_ids.append(task_id)
-        print(task_id, flush=True)
-    task_id = task_ids[0]
+            task = {
+                "id":           task_id,
+                "script":       str(script),
+                "workdir":      str(workdir),
+                "env":          env,
+                "priority":     args.priority,
+                "enqueue_time": (base_time + timedelta(microseconds=seq)).isoformat(),
+                "gpu_count":    gpu_count,
+            }
+            if args.exclusive:
+                task["exclusive"] = True
+            if index is not None:
+                task["array_index"] = index
+            if args.cpu:
+                task["cpu"] = True
+            if depends_on:
+                task["depends_on"] = depends_on
+            if timeout_seconds is not None:
+                task["timeout"] = timeout_seconds
+            if args.retries > 0:
+                task["max_retries"] = args.retries
+            tasks_to_insert.append(task)
 
-    # Poke the dispatcher so the task dispatches immediately instead of on
-    # the next poll tick.
+        # Insert entire job (or job array) atomically in one SQLite transaction.
+        task_ids = store.enqueue_tasks(tasks_to_insert)
+
+    for tid in task_ids:
+        print(tid, flush=True)
+
     if not signal_dispatcher():
         print(colour("warning: dispatcher is not running – start it with: gpu-scheduler start", YELLOW),
               file=sys.stderr)
 
     if args.follow:
-        sys.exit(follow_task(task_id))
+        sys.exit(follow_task(task_ids[0]))
 
 
 if __name__ == "__main__":

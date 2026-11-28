@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """
-gpu-status - detailed view of the GPU scheduler state.
+gpu-status - detailed view of the GPU scheduler state (SQLite v2).
 
 Shows dispatcher health, per-GPU state, pending queue, running tasks,
 and recent completions.
 
 Usage
 -----
-  gpu-status [--queue] [--done N] [--failed N] [--json]
+  gpu-status [--queue] [--done N] [--failed N] [--all]
+             [--state STATE] [--script SUBSTR] [--since DUR] [--json]
   gpu-status --watch [--queue] [--done N] [--failed N]
 
 Options
 -------
-  --queue        Show full queue details (starts expanded in watch).
-  --done N       Show N most recent completed tasks (default: 5; 10 in watch).
-  --failed N     Show N most recent failed tasks (default: 5; 10 in watch).
-  --json         Emit machine-readable JSON.
-  --watch        Open a persistent interactive terminal display.
+  --queue          Show full queue details (starts expanded in watch).
+  --done N         Show N most recent completed tasks (default: 5; 10 in watch; 100 in --json).
+  --failed N       Show N most recent failed tasks (default: 5; 10 in watch; 100 in --json).
+  --all            Return full history without default limits (especially for --json).
+  --state STATE    Filter to a single state: queue, running, done, or failed.
+  --script SUBSTR  Filter tasks whose script path contains SUBSTR.
+  --since DUR      Filter tasks from the last DUR (e.g. 1h, 24h, 7d).
+  --json           Emit machine-readable JSON.
+  --watch          Open a persistent interactive terminal display.
 
 Exit codes
 ----------
@@ -28,6 +33,7 @@ import argparse
 import json as json_mod
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # -- Bootstrap -----------------------------------------------------------------
@@ -43,33 +49,23 @@ if "watch" in sys.modules and getattr(sys.modules["watch"], "_COMMON_REF", None)
     sys.modules.pop("watch", None)
 
 from common import (
-    DONE_DIR,
-    FAILED_DIR,
-    QUEUE_DIR,
-    RUNNING_DIR,
-    TaskDirCache,
-    __version__,
-    age_label,
     BOLD,
     CYAN,
     GREEN,
     GREY,
     RED,
     YELLOW,
+    TaskDirCache,
+    __version__,
+    age_label,
     colour,
-    is_dispatcher_running,
-    is_paused,
-    list_tasks,
-    load_config,
-    read_dispatcher_pid,
-    sorted_queue,
+    die,
+    parse_duration,
     task_gpu_count,
     task_gpu_label,
     task_name,
     task_retry_label,
     task_slot_usage,
-    used_slots,
-    validate_config,
     warmup_summary,
 )
 from nvidia import (
@@ -106,8 +102,7 @@ from watch import (
     watch_toggle_selected_section as _watch_toggle_selected_section,
 )
 
-# Re-parsing every JSON in done/ + failed/ on each refresh is expensive once
-# history grows; this cache only re-reads changed files.
+JSON_HISTORY_DEFAULT = 100
 _TASK_CACHE = TaskDirCache()
 _task_slot_usage = task_slot_usage
 
@@ -116,11 +111,24 @@ def _clean(tasks: list[dict]) -> list[dict]:
     return [{k: v for k, v in t.items() if not k.startswith("_")} for t in tasks]
 
 
+def _since_iso(since_arg: str | None) -> str | None:
+    if not since_arg:
+        return None
+    try:
+        secs = parse_duration(since_arg)
+    except ValueError as exc:
+        die(str(exc))
+    return (datetime.now(tz=timezone.utc) - timedelta(seconds=secs)).isoformat()
+
+
 def _load_status_snapshot(
     *,
     done_limit: int | None = 5,
     failed_limit: int | None = 5,
     include_gpu_metrics: bool = False,
+    script_filter: str | None = None,
+    since_iso: str | None = None,
+    state_filter: str | None = None,
 ) -> dict:
     return _watch_load_status_snapshot(
         _TASK_CACHE,
@@ -128,6 +136,9 @@ def _load_status_snapshot(
         failed_limit=failed_limit,
         include_gpu_metrics=include_gpu_metrics,
         query_metrics_fn=lambda gpus: _query_gpu_metrics(gpus),
+        script_filter=script_filter,
+        since_iso=since_iso,
+        state_filter=state_filter,
     )
 
 
@@ -143,13 +154,19 @@ class _SnapshotWorker(_BaseSnapshotWorker):
 
 def print_status(args) -> bool:
     """Print human-readable status. Returns True if dispatcher is running."""
-    done_limit = 5 if args.done is None else args.done
-    failed_limit = 5 if args.failed is None else args.failed
-    snapshot = _load_status_snapshot(done_limit=done_limit, failed_limit=failed_limit)
+    done_limit = None if args.all else (5 if args.done is None else args.done)
+    failed_limit = None if args.all else (5 if args.failed is None else args.failed)
+    since_iso = _since_iso(args.since)
+    snapshot = _load_status_snapshot(
+        done_limit=done_limit,
+        failed_limit=failed_limit,
+        script_filter=args.script,
+        since_iso=since_iso,
+        state_filter=args.state,
+    )
     running = snapshot["dispatcher"]["running"]
     pid = snapshot["dispatcher"]["pid"]
 
-    # -- Header ----------------------------------------------------------------
     if running:
         print(colour("● Dispatcher running", GREEN, BOLD) + f"  (PID {pid})")
     else:
@@ -173,122 +190,116 @@ def print_status(args) -> bool:
     print(f"  Ready check    : {cfg.get('gpu_ready_free_frac', 0):.2f} free, {cfg.get('gpu_ready_timeout', 0)}s")
 
     # -- Running tasks ---------------------------------------------------------
-    rtasks = snapshot["running"]
-    print()
-    if rtasks:
-        total_slots = snapshot["slots"]["total"]
-        used = snapshot["slots"]["used"]
-        print(colour(f"  ▶ Running ({used}/{total_slots} slots)", GREEN, BOLD))
-        for task in rtasks:
-            age = age_label(task.get("start_time", ""))
-            name = task_name(task)
-            tid = task["id"]
-            gpu_label = task_gpu_label(task)
-            slot_count = task_slot_usage(task, tpg)
-            print(f"    {colour(tid, CYAN)}  {gpu_label}  slots={slot_count}  {name}  ({age})")
-    else:
-        print(colour("  ▶ No running tasks", GREY))
+    if args.state in (None, "running"):
+        rtasks = snapshot["running"]
+        print()
+        if rtasks:
+            total_slots = snapshot["slots"]["total"]
+            used = snapshot["slots"]["used"]
+            print(colour(f"  ▶ Running ({used}/{total_slots} slots)", GREEN, BOLD))
+            for task in rtasks:
+                age = age_label(task.get("start_time", ""))
+                name = task_name(task)
+                tid = task["id"]
+                gpu_label = task_gpu_label(task)
+                slot_count = task_slot_usage(task, tpg)
+                print(f"    {colour(tid, CYAN)}  {gpu_label}  slots={slot_count}  {name}  ({age})")
+        else:
+            print(colour("  ▶ No running tasks", GREY))
 
     # -- Pending queue ---------------------------------------------------------
-    qtasks = snapshot["queue"]
-    print()
-    if qtasks:
-        done_ids = snapshot["done_ids"]
-        failed_ids = snapshot["failed_ids"]
-        known_ids = snapshot["known_ids"]
-        print(colour(f"  ⏳ Queue ({len(qtasks)} task{'s' if len(qtasks) != 1 else ''})", YELLOW, BOLD))
-        limit = None if args.queue else 10
-        for i, task in enumerate(qtasks):
-            if limit and i >= limit:
-                print(f"    ... and {len(qtasks) - limit} more (use --queue to show all)")
-                break
-            age = age_label(task.get("enqueue_time", ""))
-            name = task_name(task)
-            prio = task.get("priority", 0)
-            pstr = f" [p={prio}]" if prio != 0 else ""
-            retry = task_retry_label(task).strip()
-            if retry:
-                pstr += colour(f" [{retry}]", YELLOW)
-            gstr = ""
-            if task_gpu_count(task) != 1 or task.get("exclusive") is True:
-                gstr = f" [{task_gpu_label(task, pending=True)}]"
-            dep_label = _queue_dep_label(task, done_ids, failed_ids, known_ids)
-            dstr = ""
-            if dep_label:
-                if "FAILED" in dep_label or "missing" in dep_label:
-                    dstr = colour(f" [{dep_label}]", RED)
-                elif "waiting" in dep_label:
-                    dstr = colour(f" [{dep_label}]", YELLOW)
-                else:
-                    dstr = colour(f" [{dep_label}]", GREEN)
-            print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{gstr}{dstr}  {name}  ({age})")
-    else:
-        print(colour("  ⏳ Queue empty", GREY))
+    if args.state in (None, "queue"):
+        qtasks = snapshot["queue"]
+        print()
+        if qtasks:
+            done_ids = snapshot["done_ids"]
+            failed_ids = snapshot["failed_ids"]
+            known_ids = snapshot["known_ids"]
+            print(colour(f"  ⏳ Queue ({len(qtasks)} task{'s' if len(qtasks) != 1 else ''})", YELLOW, BOLD))
+            limit = None if (args.queue or args.all) else 10
+            for i, task in enumerate(qtasks):
+                if limit and i >= limit:
+                    print(f"    ... and {len(qtasks) - limit} more (use --queue to show all)")
+                    break
+                age = age_label(task.get("enqueue_time", ""))
+                name = task_name(task)
+                prio = task.get("priority", 0)
+                pstr = f" [p={prio}]" if prio != 0 else ""
+                retry = task_retry_label(task).strip()
+                if retry:
+                    pstr += colour(f" [{retry}]", YELLOW)
+                gstr = ""
+                if task_gpu_count(task) != 1 or task.get("exclusive") is True:
+                    gstr = f" [{task_gpu_label(task, pending=True)}]"
+                dep_label = _queue_dep_label(task, done_ids, failed_ids, known_ids)
+                dstr = ""
+                if dep_label:
+                    if "FAILED" in dep_label or "missing" in dep_label:
+                        dstr = colour(f" [{dep_label}]", RED)
+                    elif "waiting" in dep_label:
+                        dstr = colour(f" [{dep_label}]", YELLOW)
+                    else:
+                        dstr = colour(f" [{dep_label}]", GREEN)
+                print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{gstr}{dstr}  {name}  ({age})")
+        else:
+            print(colour("  ⏳ Queue empty", GREY))
 
     # -- Recent done -----------------------------------------------------------
-    n_done = done_limit
-    if n_done > 0 and snapshot["done"]:
-        print()
-        print(colour(f"  ✓ Recent done (last {n_done})", GREEN))
-        for task in snapshot["done"]:
-            age = age_label(task.get("end_time", ""))
-            name = task_name(task)
-            print(f"    {colour(task['id'], GREY)}  {name}  ({age})")
+    if args.state in (None, "done"):
+        if (done_limit is None or done_limit > 0) and snapshot["done"]:
+            label = "all" if done_limit is None else f"last {done_limit}"
+            print()
+            print(colour(f"  ✓ Recent done ({label}, total {snapshot['counts']['done']})", GREEN))
+            for task in snapshot["done"]:
+                age = age_label(task.get("end_time", ""))
+                name = task_name(task)
+                print(f"    {colour(task['id'], GREY)}  {name}  ({age})")
 
     # -- Recent failures -------------------------------------------------------
-    n_fail = failed_limit
-    if n_fail > 0 and snapshot["failed"]:
-        print()
-        print(colour(f"  ✗ Recent failures (last {n_fail})", RED))
-        for task in snapshot["failed"]:
-            age = age_label(task.get("end_time", ""))
-            name = task_name(task)
-            rc = _returncode_label(task)
-            note = task.get("failure_note", "")
-            line = f"    {colour(task['id'], RED)}  rc={rc}  {name}  ({age})"
-            if note:
-                line += f"  [{note}]"
-            print(line)
+    if args.state in (None, "failed"):
+        if (failed_limit is None or failed_limit > 0) and snapshot["failed"]:
+            label = "all" if failed_limit is None else f"last {failed_limit}"
+            print()
+            print(colour(f"  ✗ Recent failures ({label}, total {snapshot['counts']['failed']})", RED))
+            for task in snapshot["failed"]:
+                age = age_label(task.get("end_time", ""))
+                name = task_name(task)
+                rc = _returncode_label(task)
+                note = task.get("failure_note", "")
+                line = f"    {colour(task['id'], RED)}  rc={rc}  {name}  ({age})"
+                if note:
+                    line += f"  [{note}]"
+                print(line)
 
     print()
     return running
 
 
-def print_json_status() -> bool:
-    """Print machine-readable JSON status."""
-    pid = read_dispatcher_pid()
-    running = pid is not None
-
-    try:
-        cfg = validate_config(load_config())
-    except FileNotFoundError:
-        cfg = {}
-    except ValueError as exc:
-        cfg = {"error": str(exc)}
-
-    rtasks = _clean(list_tasks(RUNNING_DIR))
-    gpus = cfg.get("gpu_indices", [])
-    tpg = cfg.get("tasks_per_gpu", 1)
-    used = used_slots(rtasks, tpg)
+def print_json_status(args) -> bool:
+    """Print machine-readable JSON status (done/failed bounded to 100 by default)."""
+    done_limit = None if args.all else (JSON_HISTORY_DEFAULT if args.done is None else args.done)
+    failed_limit = None if args.all else (JSON_HISTORY_DEFAULT if args.failed is None else args.failed)
+    since_iso = _since_iso(args.since)
+    snapshot = _load_status_snapshot(
+        done_limit=done_limit,
+        failed_limit=failed_limit,
+        script_filter=args.script,
+        since_iso=since_iso,
+        state_filter=args.state,
+    )
     out = {
-        "dispatcher": {
-            "running": running,
-            "pid": pid,
-        },
-        "config": cfg,
-        "paused": is_paused(),
-        "slots": {
-            "total": len(gpus) * tpg,
-            "used": used,
-            "free": len(gpus) * tpg - used,
-        },
-        "queue": _clean(sorted_queue(list_tasks(QUEUE_DIR))),
-        "running": rtasks,
-        "done": _clean(list_tasks(DONE_DIR)),
-        "failed": _clean(list_tasks(FAILED_DIR)),
+        "dispatcher": snapshot["dispatcher"],
+        "config": snapshot["config"],
+        "paused": snapshot["paused"],
+        "slots": snapshot["slots"],
+        "counts": snapshot["counts"],
+        "queue": _clean(snapshot["queue"]),
+        "running": _clean(snapshot["running"]),
+        "done": _clean(snapshot["done"]),
+        "failed": _clean(snapshot["failed"]),
     }
     print(json_mod.dumps(out, indent=2))
-    return running
+    return snapshot["dispatcher"]["running"]
 
 
 def run_watch(args) -> bool:
@@ -308,9 +319,17 @@ def main() -> None:
     parser.add_argument("--queue", action="store_true",
                         help="Show full queue (no truncation).")
     parser.add_argument("--done", type=int, default=None, metavar="N",
-                        help="Number of recent done tasks to show (default: 5; 10 in watch).")
+                        help="Number of recent done tasks to show (default: 5; 10 in watch; 100 in --json).")
     parser.add_argument("--failed", type=int, default=None, metavar="N",
-                        help="Number of recent failed tasks to show (default: 5; 10 in watch).")
+                        help="Number of recent failed tasks to show (default: 5; 10 in watch; 100 in --json).")
+    parser.add_argument("--all", action="store_true",
+                        help="Return all history rows without default truncation (useful with --json).")
+    parser.add_argument("--state", choices=("queue", "running", "done", "failed"), default=None,
+                        help="Filter output to a single task state.")
+    parser.add_argument("--script", default=None, metavar="SUBSTR",
+                        help="Filter tasks whose script path contains SUBSTR.")
+    parser.add_argument("--since", default=None, metavar="DUR",
+                        help="Filter tasks from the last DUR (e.g. 1h, 24h, 7d).")
     parser.add_argument("--json", action="store_true",
                         help="Emit machine-readable JSON.")
     parser.add_argument("--watch", action="store_true",
@@ -319,12 +338,14 @@ def main() -> None:
 
     if args.watch and args.json:
         parser.error("--watch and --json are incompatible")
+    if args.watch and (args.state or args.script or args.since):
+        parser.error("--watch cannot be combined with --state/--script/--since")
     if args.watch:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             parser.error("--watch requires an interactive terminal")
         ok = run_watch(args)
     elif args.json:
-        ok = print_json_status()
+        ok = print_json_status(args)
     else:
         ok = print_status(args)
 

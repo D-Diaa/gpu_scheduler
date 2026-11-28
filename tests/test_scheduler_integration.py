@@ -13,6 +13,8 @@ from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+import store as store_mod
 
 
 class SchedulerIntegrationTests(unittest.TestCase):
@@ -26,10 +28,6 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.work.mkdir()
         self.fakebin.mkdir()
         for name in (
-            "queue",
-            "running",
-            "done",
-            "failed",
             "logs",
             "exit-codes",
             "requests",
@@ -41,6 +39,8 @@ class SchedulerIntegrationTests(unittest.TestCase):
             shutil.copy2(src, self.lib / src.name)
         self.env = os.environ.copy()
         self.env["HOME"] = str(self.home)
+        self.env.pop("GPU_SCHEDULER_HOME", None)
+        self.env.pop("GPU_SCHEDULER_DB", None)
         self.env["PATH"] = f"{self.fakebin}:{self.env.get('PATH', '')}"
         self.env["PYTHONUNBUFFERED"] = "1"
         # Keep test warmups off real GPUs: warmup.py parks itself when torch
@@ -60,11 +60,14 @@ class SchedulerIntegrationTests(unittest.TestCase):
                         os.kill(proc.pid, signal.SIGKILL)
                     except Exception:
                         pass
-        for task_file in (self.sched / "running").glob("*.json"):
+        db_path = self.sched / "state.db"
+        if db_path.exists():
             try:
-                pid = json.loads(task_file.read_text()).get("pid")
-                if pid:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                with store_mod.TaskStore(db_path) as st:
+                    for t in st.list_tasks("running"):
+                        pid = t.get("pid")
+                        if pid:
+                            os.killpg(os.getpgid(pid), signal.SIGKILL)
             except Exception:
                 pass
         self.tmp.cleanup()
@@ -149,8 +152,27 @@ class SchedulerIntegrationTests(unittest.TestCase):
                 pass
         return True
 
+    def has_task(self, state: str, task_id: str) -> bool:
+        with store_mod.TaskStore(self.sched / "state.db") as st:
+            return st.get_task_state(task_id) == state
+
+    def task_ids(self, state: str) -> set[str]:
+        with store_mod.TaskStore(self.sched / "state.db") as st:
+            return st.all_task_ids(states=(state,))
+
+    def put_task(self, state: str, record: dict) -> None:
+        rec = dict(record)
+        rec["_state"] = state
+        with store_mod.TaskStore(self.sched / "state.db") as st:
+            st.enqueue_tasks([rec])
+
     def task_json(self, state: str, task_id: str) -> dict:
-        return json.loads((self.sched / state / f"{task_id}.json").read_text())
+        with store_mod.TaskStore(self.sched / "state.db") as st:
+            t = st.get_task(task_id)
+            self.assertIsNotNone(t, f"task {task_id} not found")
+            self.assertEqual(t["_state"], state, f"expected {task_id} in {state}, got {t['_state']}")
+            t.pop("_state", None)
+            return t
 
     def test_restart_recovers_live_task_before_dispatching_more_work(self):
         self.write_config(tasks_per_gpu=2)
@@ -165,18 +187,18 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d1 = self.start_dispatcher()
         first_id = self.run_cli("gpu-enqueue", first, "--exclusive").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{first_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", first_id))
         self.stop_dispatcher(d1)
 
         d2 = self.start_dispatcher()
         second_id = self.run_cli("gpu-enqueue", second).stdout.strip()
         time.sleep(0.3)
         self.assertFalse((self.work / "second.started").exists())
-        self.assertTrue((self.sched / "queue" / f"{second_id}.json").exists())
+        self.assertTrue(self.has_task("queue", second_id))
 
         self.wait_for(lambda: (self.work / "second.started").exists(), timeout=4)
-        self.wait_for(lambda: (self.sched / "done" / f"{first_id}.json").exists(), timeout=4)
-        self.wait_for(lambda: (self.sched / "done" / f"{second_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("done", first_id), timeout=4)
+        self.wait_for(lambda: self.has_task("done", second_id), timeout=4)
         self.stop_dispatcher(d2)
 
     def test_second_slot_dispatch_does_not_wait_for_full_free_vram(self):
@@ -199,8 +221,8 @@ class SchedulerIntegrationTests(unittest.TestCase):
         a_id = self.run_cli("gpu-enqueue", a).stdout.strip()
         b_id = self.run_cli("gpu-enqueue", b).stdout.strip()
         self.wait_for(
-            lambda: (self.sched / "running" / f"{a_id}.json").exists()
-            and (self.sched / "running" / f"{b_id}.json").exists(),
+            lambda: self.has_task("running", a_id)
+            and self.has_task("running", b_id),
             timeout=3,
         )
         self.stop_dispatcher(d)
@@ -247,7 +269,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", cpu, "--cpu").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", task_id))
 
         running = self.task_json("running", task_id)
         self.assertTrue(running["cpu"])
@@ -258,7 +280,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         status = json.loads(self.run_cli("gpu-status", "--json").stdout)
         self.assertEqual(status["slots"], {"total": 0, "used": 0, "free": 0})
 
-        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("done", task_id), timeout=4)
         env_lines = (self.work / "cpu.env").read_text().splitlines()
         self.assertEqual(env_lines, ["cuda=", "indices=", "count=0", "index="])
         self.stop_dispatcher(d)
@@ -272,22 +294,22 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         blocker_id = self.run_cli("gpu-enqueue", blocker, "--priority", "-10").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{blocker_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", blocker_id))
 
         large_id = self.run_cli("gpu-enqueue", large, "--gpus", "2").stdout.strip()
         same_id = self.run_cli("gpu-enqueue", same, "--cpu").stdout.strip()
         low_id = self.run_cli("gpu-enqueue", low, "--cpu", "--priority", "1").stdout.strip()
 
         self.wait_for(lambda: (self.work / "same_cpu.started").exists(), timeout=3)
-        self.assertTrue((self.sched / "queue" / f"{large_id}.json").exists())
+        self.assertTrue(self.has_task("queue", large_id))
         time.sleep(0.3)
         self.assertFalse((self.work / "low_cpu.started").exists())
-        self.assertTrue((self.sched / "queue" / f"{low_id}.json").exists())
+        self.assertTrue(self.has_task("queue", low_id))
 
         self.wait_for(lambda: (self.work / "large.started").exists(), timeout=4)
         self.wait_for(lambda: (self.work / "low_cpu.started").exists(), timeout=4)
         for task_id in (blocker_id, large_id, same_id, low_id):
-            self.wait_for(lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+            self.wait_for(lambda task_id=task_id: self.has_task("done", task_id), timeout=4)
         self.stop_dispatcher(d)
 
     def test_multi_gpu_task_gets_env_and_exclusive_gpus(self):
@@ -303,7 +325,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         multi_id = self.run_cli("gpu-enqueue", multi, "--gpus", "2").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{multi_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", multi_id))
         running = self.task_json("running", multi_id)
         self.assertEqual(running["gpu_count"], 2)
         self.assertEqual(running["gpu_indices"], [0, 1])
@@ -312,13 +334,13 @@ class SchedulerIntegrationTests(unittest.TestCase):
         single_id = self.run_cli("gpu-enqueue", single).stdout.strip()
         time.sleep(0.2)
         self.assertFalse((self.work / "single.started").exists())
-        self.assertTrue((self.sched / "queue" / f"{single_id}.json").exists())
+        self.assertTrue(self.has_task("queue", single_id))
 
         self.wait_for(lambda: (self.work / "single.started").exists(), timeout=4)
         env_lines = (self.work / "multi.env").read_text().splitlines()
         self.assertEqual(env_lines, ["cuda=0,1", "indices=0,1", "count=2", "index=0"])
-        self.wait_for(lambda: (self.sched / "done" / f"{multi_id}.json").exists(), timeout=4)
-        self.wait_for(lambda: (self.sched / "done" / f"{single_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("done", multi_id), timeout=4)
+        self.wait_for(lambda: self.has_task("done", single_id), timeout=4)
         self.stop_dispatcher(d)
 
     def test_single_gpu_exclusive_task_reserves_all_slots(self):
@@ -330,7 +352,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         exclusive_id = self.run_cli("gpu-enqueue", exclusive, "--exclusive").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{exclusive_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", exclusive_id))
 
         running = self.task_json("running", exclusive_id)
         self.assertTrue(running["exclusive"])
@@ -354,11 +376,11 @@ class SchedulerIntegrationTests(unittest.TestCase):
         shared_id = self.run_cli("gpu-enqueue", shared).stdout.strip()
         time.sleep(0.2)
         self.assertFalse((self.work / "shared.started").exists())
-        self.assertTrue((self.sched / "queue" / f"{shared_id}.json").exists())
+        self.assertTrue(self.has_task("queue", shared_id))
 
         self.wait_for(lambda: (self.work / "shared.started").exists(), timeout=4)
-        self.wait_for(lambda: (self.sched / "done" / f"{exclusive_id}.json").exists(), timeout=4)
-        self.wait_for(lambda: (self.sched / "done" / f"{shared_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("done", exclusive_id), timeout=4)
+        self.wait_for(lambda: self.has_task("done", shared_id), timeout=4)
         self.stop_dispatcher(d)
 
     def test_same_priority_backfill_but_not_lower_priority(self):
@@ -370,22 +392,22 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         blocker_id = self.run_cli("gpu-enqueue", blocker, "--priority", "-10").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{blocker_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", blocker_id))
 
         large_id = self.run_cli("gpu-enqueue", large, "--gpus", "2").stdout.strip()
         same_id = self.run_cli("gpu-enqueue", same).stdout.strip()
         low_id = self.run_cli("gpu-enqueue", low, "--priority", "1").stdout.strip()
 
         self.wait_for(lambda: (self.work / "same.started").exists(), timeout=3)
-        self.assertTrue((self.sched / "queue" / f"{large_id}.json").exists())
+        self.assertTrue(self.has_task("queue", large_id))
         time.sleep(0.3)
         self.assertFalse((self.work / "low.started").exists())
-        self.assertTrue((self.sched / "queue" / f"{low_id}.json").exists())
+        self.assertTrue(self.has_task("queue", low_id))
 
         self.wait_for(lambda: (self.work / "large.started").exists(), timeout=4)
         self.wait_for(lambda: (self.work / "low.started").exists(), timeout=4)
         for task_id in (blocker_id, large_id, same_id, low_id):
-            self.wait_for(lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+            self.wait_for(lambda task_id=task_id: self.has_task("done", task_id), timeout=4)
         self.stop_dispatcher(d)
 
     def test_stopped_defer_and_kill_gpu_preserve_multi_gpu_count(self):
@@ -394,22 +416,22 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", task_id))
         self.stop_dispatcher(d)
 
         self.run_cli("gpu-scheduler", "defer", task_id[:12])
         queued = self.task_json("queue", task_id)
         self.assertEqual(queued["gpu_count"], 2)
-        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("running", task_id))
 
         d = self.start_dispatcher()
-        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", task_id))
         self.stop_dispatcher(d)
 
         self.run_cli("gpu-scheduler", "kill-gpu", "1")
         queued = self.task_json("queue", task_id)
         self.assertEqual(queued["gpu_count"], 2)
-        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("running", task_id))
 
     def test_live_kill_gpu_requeues_whole_multi_gpu_task(self):
         self.write_config(tasks_per_gpu=1, gpu_indices=[0, 1])
@@ -417,14 +439,14 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script, "--gpus", "2").stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", task_id))
 
         self.run_cli("gpu-scheduler", "kill-gpu", "1")
 
-        self.wait_for(lambda: (self.sched / "queue" / f"{task_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("queue", task_id), timeout=4)
         queued = self.task_json("queue", task_id)
         self.assertEqual(queued["gpu_count"], 2)
-        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("running", task_id))
         self.stop_dispatcher(d)
 
     def test_dependencies_resolve_prefixes_and_delete_cascades(self):
@@ -437,7 +459,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.task_json("queue", child_id)["depends_on"], [parent_id])
 
         self.run_cli("gpu-delete", parent_id[:-2])
-        self.assertFalse((self.sched / "queue" / f"{child_id}.json").exists())
+        self.assertFalse(self.has_task("queue", child_id))
         failed = self.task_json("failed", child_id)
         self.assertEqual(failed["returncode"], -2)
         self.assertIn("dependency deleted", failed["failure_note"])
@@ -461,12 +483,12 @@ class SchedulerIntegrationTests(unittest.TestCase):
             "returncode": 2,
             "failure_note": "failed for test",
         }
-        (self.sched / "failed" / f"{task_id}.json").write_text(json.dumps(failed_task) + "\n")
+        self.put_task("failed", failed_task)
         (self.sched / "exit-codes" / f"{task_id}.rc").write_text("2\n")
 
         self.run_cli("gpu-scheduler", "retry", task_id[:12])
 
-        self.assertFalse((self.sched / "failed" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("failed", task_id))
         self.assertFalse((self.sched / "exit-codes" / f"{task_id}.rc").exists())
         queued = self.task_json("queue", task_id)
         self.assertEqual(queued["script"], str(script))
@@ -504,22 +526,22 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         first_id = self.run_cli("gpu-enqueue", first).stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{first_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", first_id))
         second_id = self.run_cli("gpu-enqueue", second).stdout.strip()
-        self.wait_for(lambda: (self.sched / "queue" / f"{second_id}.json").exists())
+        self.wait_for(lambda: self.has_task("queue", second_id))
         second_enqueue_time = self.task_json("queue", second_id)["enqueue_time"]
 
         self.run_cli("gpu-scheduler", "defer", first_id[:12])
 
         self.wait_for(
-            lambda: (self.sched / "queue" / f"{first_id}.json").exists()
-            and (self.sched / "running" / f"{second_id}.json").exists(),
+            lambda: self.has_task("queue", first_id)
+            and self.has_task("running", second_id),
             timeout=4,
         )
         requeued = self.task_json("queue", first_id)
         self.assertGreater(requeued["enqueue_time"], second_enqueue_time)
         self.assertEqual(requeued["script"], str(first))
-        self.assertFalse((self.sched / "failed" / f"{first_id}.json").exists())
+        self.assertFalse(self.has_task("failed", first_id))
         self.stop_dispatcher(d)
 
     def test_kill_live_queued_task_moves_to_failed_without_returncode(self):
@@ -530,7 +552,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         d = self.start_dispatcher()
         self.run_cli("gpu-scheduler", "kill", task_id[:12])
 
-        self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("queue", task_id))
         failed = self.task_json("failed", task_id)
         self.assertNotIn("returncode", failed)
         self.assertIn("killed before start", failed["failure_note"])
@@ -546,7 +568,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         self.run_cli("gpu-scheduler", "kill", task_id[:12])
 
-        self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("queue", task_id))
         failed = self.task_json("failed", task_id)
         self.assertNotIn("returncode", failed)
         self.assertIn("killed before start", failed["failure_note"])
@@ -562,20 +584,20 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", task_id))
         self.wait_for(lambda: (self.work / "child.pid").exists())
         child_pid = int((self.work / "child.pid").read_text().strip())
         self.assertTrue(self.pid_alive(child_pid))
 
         self.run_cli("gpu-scheduler", "kill", task_id[:12])
 
-        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("failed", task_id), timeout=4)
         self.wait_for(lambda: not self.pid_alive(child_pid), timeout=4)
         failed = self.task_json("failed", task_id)
         self.assertNotIn("returncode", failed)
         self.assertIn("killed via gpu-scheduler kill", failed["failure_note"])
-        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
-        self.assertFalse((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("running", task_id))
+        self.assertFalse(self.has_task("queue", task_id))
         self.assertFalse((self.sched / "exit-codes" / f"{task_id}.rc").exists())
         self.stop_dispatcher(d)
 
@@ -588,11 +610,11 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.task_json("queue", task_id)["timeout"], 1.0)
 
         self.wait_for(lambda: (self.work / "overrun.started").exists(), timeout=4)
-        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=6)
+        self.wait_for(lambda: self.has_task("failed", task_id), timeout=6)
         failed = self.task_json("failed", task_id)
         self.assertNotIn("returncode", failed)
         self.assertIn("timed out after 1s", failed["failure_note"])
-        self.assertFalse((self.sched / "running" / f"{task_id}.json").exists())
+        self.assertFalse(self.has_task("running", task_id))
         self.stop_dispatcher(d)
 
     def test_enqueue_timeout_accepts_durations_and_rejects_garbage(self):
@@ -619,13 +641,13 @@ class SchedulerIntegrationTests(unittest.TestCase):
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script, "--retries", "5").stdout.strip()
 
-        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=8)
+        self.wait_for(lambda: self.has_task("done", task_id), timeout=8)
         done = self.task_json("done", task_id)
         self.assertEqual(done["attempt"], 2)
         self.assertEqual(done["max_retries"], 5)
         self.assertIn("rc=7", done["last_failure"])
         self.assertEqual((self.work / "flaky.count").read_text(), "3")
-        self.assertEqual(list((self.sched / "failed").glob("*.json")), [])
+        self.assertEqual(self.task_ids("failed"), set())
         self.stop_dispatcher(d)
 
     def test_retries_exhausted_lands_in_failed(self):
@@ -640,7 +662,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script, "--retries", "2").stdout.strip()
 
-        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=8)
+        self.wait_for(lambda: self.has_task("failed", task_id), timeout=8)
         failed = self.task_json("failed", task_id)
         self.assertEqual(failed["returncode"], 3)
         self.assertEqual(failed["attempt"], 2)
@@ -656,13 +678,13 @@ class SchedulerIntegrationTests(unittest.TestCase):
         task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
 
         time.sleep(0.5)
-        self.assertTrue((self.sched / "queue" / f"{task_id}.json").exists())
+        self.assertTrue(self.has_task("queue", task_id))
         self.assertFalse((self.work / "paused.started").exists())
         status = json.loads(self.run_cli("gpu-status", "--json").stdout)
         self.assertTrue(status["paused"])
 
         self.run_cli("gpu-scheduler", "resume")
-        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("done", task_id), timeout=4)
         status = json.loads(self.run_cli("gpu-status", "--json").stdout)
         self.assertFalse(status["paused"])
         self.stop_dispatcher(d)
@@ -695,9 +717,9 @@ class SchedulerIntegrationTests(unittest.TestCase):
         gpu_id = self.run_cli("gpu-enqueue", gpu_task).stdout.strip()
         cpu_id = self.run_cli("gpu-enqueue", cpu_task, "--cpu").stdout.strip()
 
-        self.wait_for(lambda: (self.sched / "done" / f"{cpu_id}.json").exists(), timeout=3)
+        self.wait_for(lambda: self.has_task("done", cpu_id), timeout=3)
         self.assertFalse((self.work / "gated.started").exists())
-        self.assertTrue((self.sched / "queue" / f"{gpu_id}.json").exists())
+        self.assertTrue(self.has_task("queue", gpu_id))
         self.stop_dispatcher(d)
 
     def test_pending_gated_task_can_be_killed_immediately(self):
@@ -716,7 +738,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         t0 = time.time()
         self.run_cli("gpu-scheduler", "kill", task_id[:12])
         self.assertLess(time.time() - t0, 5.0)
-        self.wait_for(lambda: (self.sched / "failed" / f"{task_id}.json").exists(), timeout=3)
+        self.wait_for(lambda: self.has_task("failed", task_id), timeout=3)
         failed = self.task_json("failed", task_id)
         self.assertNotIn("returncode", failed)
         self.stop_dispatcher(d)
@@ -727,7 +749,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
-        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=4)
+        self.wait_for(lambda: self.has_task("done", task_id), timeout=4)
         self.assertFalse((self.sched / "warmup_0.pid").exists())
         self.stop_dispatcher(d)
 
@@ -759,18 +781,18 @@ class SchedulerIntegrationTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=6) as pool:
             task_ids = list(pool.map(lambda _: self.run_cli("gpu-enqueue", script).stdout.strip(), range(18)))
 
-        self.wait_for(lambda: len(list((self.sched / "running").glob("*.json"))) > 0)
+        self.wait_for(lambda: len(self.task_ids("running")) > 0)
         self.stop_dispatcher(d)
         d = self.start_dispatcher()
         time.sleep(0.15)
         self.stop_dispatcher(d)
         d = self.start_dispatcher()
 
-        self.wait_for(lambda: len(list((self.sched / "done").glob("*.json"))) == len(task_ids), timeout=8)
-        self.assertEqual(list((self.sched / "failed").glob("*.json")), [])
-        self.assertEqual(list((self.sched / "queue").glob("*.json")), [])
-        self.assertEqual(list((self.sched / "running").glob("*.json")), [])
-        self.assertEqual({p.stem for p in (self.sched / "done").glob("*.json")}, set(task_ids))
+        self.wait_for(lambda: len(self.task_ids("done")) == len(task_ids), timeout=8)
+        self.assertEqual(self.task_ids("failed"), set())
+        self.assertEqual(self.task_ids("queue"), set())
+        self.assertEqual(self.task_ids("running"), set())
+        self.assertEqual(self.task_ids("done"), set(task_ids))
 
         starts = (self.work / "starts.log").read_text().splitlines()
         finishes = (self.work / "finishes.log").read_text().splitlines()
@@ -810,7 +832,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         task_id = self.run_cli(
             "gpu-enqueue", script, "--timeout", "60", "--retries", "2"
         ).stdout.strip()
-        self.wait_for(lambda: (self.sched / "running" / f"{task_id}.json").exists())
+        self.wait_for(lambda: self.has_task("running", task_id))
         original_enqueue_time = self.task_json("running", task_id)["enqueue_time"]
         self.stop_dispatcher(d)
 
@@ -841,8 +863,8 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         # The stale kill must NOT have fired; gpu_indices=[] means the task
         # can never dispatch, so it must still sit in the queue.
-        self.assertTrue((self.sched / "queue" / f"{task_id}.json").exists())
-        self.assertFalse((self.sched / "failed" / f"{task_id}.json").exists())
+        self.assertTrue(self.has_task("queue", task_id))
+        self.assertFalse(self.has_task("failed", task_id))
         result = json.loads(
             (self.sched / "request-results" / f"{request_id}.json").read_text()
         )
@@ -867,7 +889,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         d = self.start_dispatcher()
         task_id = self.run_cli("gpu-enqueue", script).stdout.strip()
-        self.wait_for(lambda: (self.sched / "done" / f"{task_id}.json").exists(), timeout=6)
+        self.wait_for(lambda: self.has_task("done", task_id), timeout=6)
 
         done = self.task_json("done", task_id)
         self.assertIn("gpu_metrics", done)
@@ -907,7 +929,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
             }),
         ]
         for state, record in records:
-            (self.sched / state / f"{record['id']}.json").write_text(json.dumps(record) + "\n")
+            self.put_task(state, record)
 
         out = self.run_cli("gpu-scheduler", "stats", "--json", "--days", "7").stdout
         stats = json.loads(out)
@@ -1003,7 +1025,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         for task_id in (a_id, b_id, multi_id, c_id, d_id):
             self.wait_for(
-                lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(),
+                lambda task_id=task_id: self.has_task("done", task_id),
                 timeout=6,
             )
         self.stop_dispatcher(d)
@@ -1047,7 +1069,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         d = self.start_dispatcher()
         for task_id in ids:
             self.wait_for(
-                lambda task_id=task_id: (self.sched / "done" / f"{task_id}.json").exists(),
+                lambda task_id=task_id: self.has_task("done", task_id),
                 timeout=6,
             )
         lines = (self.work / "array.out").read_text().splitlines()
@@ -1060,9 +1082,9 @@ class SchedulerIntegrationTests(unittest.TestCase):
         fresh = datetime.now(timezone.utc).isoformat()
 
         def put(state: str, task_id: str, end_time: str) -> None:
-            (self.sched / state / f"{task_id}.json").write_text(json.dumps({
+            self.put_task(state, {
                 "id": task_id, "script": "/x.sh", "end_time": end_time, "returncode": 0,
-            }))
+            })
             (self.sched / "logs" / f"{task_id}.log").write_text("log\n")
 
         put("done", "20200101_000000_olddep", old)
@@ -1071,11 +1093,11 @@ class SchedulerIntegrationTests(unittest.TestCase):
         put("failed", "20200101_000000_oldbad", old)
 
         # A queued task depending on olddep must protect it from gc.
-        (self.sched / "queue" / "20200101_000000_waiter.json").write_text(json.dumps({
+        self.put_task("queue", {
             "id": "20200101_000000_waiter", "script": "/x.sh", "workdir": "/",
             "env": {}, "priority": 0, "enqueue_time": fresh, "gpu_count": 1,
             "depends_on": ["20200101_000000_olddep"],
-        }))
+        })
 
         orphan = self.sched / "logs" / "20200101_000000_orphan.log"
         orphan.write_text("orphan\n")
@@ -1084,16 +1106,16 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         dry = self.run_cli("gpu-scheduler", "gc", "--days", "30", "--dry-run")
         self.assertIn("Would remove", dry.stdout)
-        self.assertTrue((self.sched / "failed" / "20200101_000000_oldbad.json").exists())
+        self.assertTrue(self.has_task("failed", "20200101_000000_oldbad"))
 
         self.run_cli("gpu-scheduler", "gc", "--days", "30")
-        self.assertFalse((self.sched / "done" / "20200101_000000_oldfre.json").exists())
+        self.assertFalse(self.has_task("done", "20200101_000000_oldfre"))
         self.assertFalse((self.sched / "logs" / "20200101_000000_oldfre.log").exists())
-        self.assertFalse((self.sched / "failed" / "20200101_000000_oldbad.json").exists())
+        self.assertFalse(self.has_task("failed", "20200101_000000_oldbad"))
         self.assertFalse(orphan.exists())
-        self.assertTrue((self.sched / "done" / "20200101_000000_olddep.json").exists())
+        self.assertTrue(self.has_task("done", "20200101_000000_olddep"))
         self.assertTrue((self.sched / "logs" / "20200101_000000_olddep.log").exists())
-        self.assertTrue((self.sched / "done" / "20200101_000000_recent.json").exists())
+        self.assertTrue(self.has_task("done", "20200101_000000_recent"))
         self.assertTrue((self.sched / "logs" / "20200101_000000_recent.log").exists())
 
     def test_status_shows_most_recent_failures(self):
@@ -1101,10 +1123,10 @@ class SchedulerIntegrationTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         for i in range(7):
             end = (now - timedelta(minutes=7 - i)).isoformat()
-            (self.sched / "failed" / f"20200101_00000{i}_aaaaa{i}.json").write_text(json.dumps({
+            self.put_task("failed", {
                 "id": f"20200101_00000{i}_aaaaa{i}", "script": f"/job{i}.sh",
                 "end_time": end, "returncode": 1,
-            }))
+            })
         out = self.run_cli("gpu-scheduler", "status").stdout
         self.assertNotIn("job0.sh", out)
         self.assertNotIn("job1.sh", out)
@@ -1115,10 +1137,10 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.write_config()
         script = self.write_script("dep_warn.sh", "true\n")
         failed_id = "20200101_000000_deadfa"
-        (self.sched / "failed" / f"{failed_id}.json").write_text(json.dumps({
+        self.put_task("failed", {
             "id": failed_id, "script": "/x.sh",
             "end_time": datetime.now(timezone.utc).isoformat(), "returncode": 1,
-        }))
+        })
         out = self.run_cli("gpu-enqueue", script, "--after", failed_id)
         self.assertIn("already failed", out.stderr)
 

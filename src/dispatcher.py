@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
 """
-dispatcher.py — GPU Scheduler daemon (non-blocking event loop).
+dispatcher.py — GPU Scheduler v2 daemon (SQLite WAL + non-blocking event loop).
 
 Responsibilities
 ----------------
 1. Owns a fixed set of GPU indices (from config.json).
 2. Keeps each fully idle GPU warm by running warmup.py in a subprocess.
-3. Watches ~/.gpu-scheduler/queue/ and a Unix domain control socket
-   (~/.gpu-scheduler/dispatcher.sock) in a select()-driven event loop woken
-   immediately by SIGHUP/SIGTERM via signal.set_wakeup_fd().
+3. Reads and updates task state atomically in SQLite (state.db) while serving
+   live CLI control actions over a Unix domain socket (dispatcher.sock) in a
+   select()-driven event loop woken immediately via signal.set_wakeup_fd().
 4. Dispatches tasks to GPU slots (up to tasks_per_gpu concurrent tasks per
    GPU), spreading load evenly across GPUs.
-5. Enforces per-task timeouts, automatic retries, and pinned anti-starvation
-   draining for whole-GPU tasks.
+5. Enforces per-task timeouts, automatic retries, per-attempt history, event
+   auditing, and pinned anti-starvation draining for whole-GPU tasks.
 6. When a task finishes and a GPU becomes fully idle, restarts warmup.
 7. Writes its PID to dispatcher.pid atomically so CLI tools can signal it.
-
-Signals
--------
-SIGTERM / SIGINT – graceful shutdown: stop warmup processes, exit loop;
-                   running tasks continue and are recovered on restart.
-SIGHUP           – wake immediately; reload config only if config.json
-                   changed on disk.
 """
 
 import fcntl
@@ -45,20 +38,14 @@ from common import (
     CONFIG_FILE,
     DEFAULT_CONFIG,
     DISPATCHER_LOG,
-    DONE_DIR,
     EXIT_CODES_DIR,
-    FAILED_DIR,
     LOCK_FILE,
     LOGS_DIR,
     PID_FILE,
-    QUEUE_DIR,
     REQUEST_RESULTS_DIR,
     REQUESTS_DIR,
-    RUNNING_DIR,
     SCHEDULER_HOME,
     SOCKET_FILE,
-    TaskDirCache,
-    cascade_fail_dependents,
     cleanup_exit_code,
     ensure_state_dirs,
     format_duration,
@@ -68,36 +55,27 @@ from common import (
     kill_process_tree,
     list_tasks,
     load_config,
+    open_store,
     parse_iso,
     pid_matches_cmdline,
     proc_ppid_map,
     process_alive,
     process_starttime,
     process_tree_pids,
-    read_task,
     record_pid_starttimes,
-    retry_failed_task,
-    set_queued_task_priority,
     signal_process_tree,
-    sorted_queue,
     task_gpu_indices,
-    task_ids_in,
-    task_ids_in_all_state_dirs,
     task_requires_exclusive_gpus,
-    task_to_queue_record,
     terminate_process_group,
     validate_config,
     validate_task_for_launch,
     write_dispatcher_request_result,
     write_file_atomic,
-    write_task,
 )
 from ipc import IpcServer, send_response
 from nvidia import AsyncSmiProbe, MetricsSampler
 from scheduler import (
     GPU,
-    KILL_HARD_TIMEOUT,
-    KILL_TERM_TIMEOUT,
     Allocation,
     DrainTracker,
     PendingKill,
@@ -155,9 +133,6 @@ def _setup_logging() -> logging.Logger:
         backupCount=DISPATCHER_LOG_KEEP,
     )
     handlers: list[logging.Handler] = [file_handler]
-    # When daemonized, stdout is already redirected into DISPATCHER_LOG —
-    # a StreamHandler would write every line twice. Only mirror to stdout
-    # when it is a real terminal (foreground mode).
     try:
         if sys.stdout.isatty():
             handlers.append(logging.StreamHandler(sys.stdout))
@@ -177,6 +152,7 @@ class Dispatcher:
         self._acquire_singleton_lock()
         self.config             = validate_config(load_config())
         self._config_mtime      = self._read_config_mtime()
+        self.store              = open_store(cfg=self.config, log=self.log, auto_migrate=True)
         self.gpus: dict[int, GPU] = {}
         self._running           = True
         self._reload_requested  = False
@@ -187,7 +163,6 @@ class Dispatcher:
         self.pending_kills: list[PendingKill] = []
         # (proc, sigkill_deadline_monotonic)
         self._dying_warmups: list[tuple[subprocess.Popen, float]] = []
-        self._queue_cache       = TaskDirCache()
         self._was_paused        = is_paused()
         self._next_results_gc   = 0.0
         self._metrics           = MetricsSampler(self.log)
@@ -196,13 +171,16 @@ class Dispatcher:
         self._wakeup_r: int | None = None
         self._wakeup_w: int | None = None
 
+        self.log.info(
+            "State store: %s (journal=%s).",
+            self.store.db_path,
+            self.store.journal_mode,
+        )
         self._init_gpus()
         self._recover_running_tasks()
 
     def _acquire_singleton_lock(self) -> None:
         SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
-        # "a" (not "w"): a losing contender must not truncate the lock file
-        # contents written by the live dispatcher before flock() rejects it.
         self._lock_fh = open(LOCK_FILE, "a")
         try:
             fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -275,8 +253,6 @@ class Dispatcher:
         self._running = False
 
     def _handle_reload(self, _signum, _frame) -> None:
-        # SIGHUP doubles as a cheap "wake up now" poke from CLI tools;
-        # _apply_reload only re-reads config when the file actually changed.
         self._reload_requested = True
         self._control_requested = True
 
@@ -284,12 +260,10 @@ class Dispatcher:
         self._reload_requested = False
         mtime = self._read_config_mtime()
         if mtime == self._config_mtime:
-            return   # just a wake-up poke, not a config change
+            return
         try:
             new_cfg = validate_config(load_config())
         except Exception as e:
-            # Do NOT advance _config_mtime on failure so a subsequent SIGHUP
-            # (or retry after a partial write) re-reads the file.
             self.log.error("Config reload failed: %s", e)
             return
         self._config_mtime = mtime
@@ -305,7 +279,6 @@ class Dispatcher:
         self.config["multi_gpu_drain_sec"] = new_cfg.get(
             "multi_gpu_drain_sec", DEFAULT_CONFIG["multi_gpu_drain_sec"])
 
-        # tasks_per_gpu: grow slots immediately; shrink drains in place & trims free slots
         new_tpg = new_cfg.get("tasks_per_gpu", 1)
         old_tpg = self.config.get("tasks_per_gpu", 1)
         if new_tpg != old_tpg:
@@ -365,46 +338,34 @@ class Dispatcher:
     def _cleanup_exit_code(self, task_id: str) -> None:
         cleanup_exit_code(task_id)
 
-    def _requeue_task(
-        self,
-        task: dict,
-        source_path: Path | None,
-        note: str = "",
-        *,
-        fresh_enqueue_time: bool = False,
-    ) -> None:
-        requeue_task = task_to_queue_record(task, fresh_enqueue_time=fresh_enqueue_time)
-        write_task(QUEUE_DIR, requeue_task)
-        if source_path:
-            source_path.unlink(missing_ok=True)
-        if note:
-            self.log.warning("Task %s requeued: %s.", task.get("id", "?"), note)
-
     def _finalize_task(
         self,
-        task: dict,
-        task_path: Path | None,
+        task_id: str,
+        *,
         returncode: int | None,
         note: str = "",
+        gpu_metrics: dict | None = None,
+        event: str | None = None,
     ) -> None:
-        task_id = task["id"]
-        result = {k: v for k, v in task.items() if not k.startswith("_")}
-        result["end_time"] = iso_now()
-        if returncode is None:
-            result.pop("returncode", None)
-        else:
-            result["returncode"] = returncode
-        if note:
-            result["failure_note"] = note
-        dest_dir = DONE_DIR if returncode == 0 else FAILED_DIR
-        write_task(dest_dir, result)
-        if task_path:
-            task_path.unlink(missing_ok=True)
+        self.store.finalize_task(
+            task_id,
+            returncode=returncode,
+            note=note,
+            gpu_metrics=gpu_metrics,
+            event=event,
+        )
         self._cleanup_exit_code(task_id)
 
     # ── Retries ───────────────────────────────────────────────────────────────
 
-    def _maybe_retry(self, task: dict, note: str) -> bool:
+    def _maybe_retry(
+        self,
+        task: dict,
+        note: str,
+        *,
+        attempt_rc: int | None = None,
+        gpu_metrics: dict | None = None,
+    ) -> bool:
         """Requeue a failed task if it has retries left. Returns True if requeued."""
         try:
             max_retries = int(task.get("max_retries", 0) or 0)
@@ -413,33 +374,49 @@ class Dispatcher:
             return False
         if max_retries <= 0 or attempt >= max_retries:
             return False
-        queued = task_to_queue_record(task, fresh_enqueue_time=True)
-        queued["attempt"] = attempt + 1
-        queued["last_failure"] = note
-        write_task(QUEUE_DIR, queued)
+        task_id = task["id"]
+        self.store.requeue_task(
+            task_id,
+            fresh_enqueue_time=True,
+            attempt=attempt + 1,
+            last_failure=note,
+            event="auto_retried",
+            detail={"attempt": attempt + 1, "max_retries": max_retries, "reason": note},
+            close_open_attempt=True,
+            attempt_rc=attempt_rc,
+            attempt_note=note,
+            gpu_metrics=gpu_metrics,
+        )
+        self._cleanup_exit_code(task_id)
         self.log.warning(
             "Task %s failed (%s); auto-retry %d/%d queued.",
-            task.get("id", "?"), note, attempt + 1, max_retries,
+            task_id, note, attempt + 1, max_retries,
         )
         return True
 
     def _conclude_failure(
         self,
         task: dict,
-        task_path: Path | None,
         *,
         returncode: int | None,
         note: str,
         retry_eligible: bool,
+        gpu_metrics: dict | None = None,
+        event: str | None = None,
     ) -> None:
         """Fail a finished/killed task, or requeue it when retries remain."""
         retry_note = note or (f"rc={returncode}" if returncode is not None else "killed")
-        if retry_eligible and self._maybe_retry(task, retry_note):
-            if task_path:
-                task_path.unlink(missing_ok=True)
-            self._cleanup_exit_code(task["id"])
+        if retry_eligible and self._maybe_retry(
+            task, retry_note, attempt_rc=returncode, gpu_metrics=gpu_metrics
+        ):
             return
-        self._finalize_task(task, task_path, returncode=returncode, note=note)
+        self._finalize_task(
+            task["id"],
+            returncode=returncode,
+            note=note,
+            gpu_metrics=gpu_metrics,
+            event=event,
+        )
 
     # ── Task bookkeeping helpers ──────────────────────────────────────────────
 
@@ -509,8 +486,6 @@ class Dispatcher:
         for gpu in set(affected):
             gpu.trim_excess_free_slots()
             if gpu.started_count == 0:
-                # GPU is going back to (or through) idle: the next first task
-                # on it must re-confirm memory readiness.
                 gpu.reset_gate()
 
     def _drop_pending_launch(self, allocation: Allocation) -> None:
@@ -542,7 +517,14 @@ class Dispatcher:
             )
             if pid:
                 kill_process_tree(int(pid), expected_starttime=pid_starttime)
-            self._requeue_task(task, task.get("_path"), note="assigned GPU is no longer managed")
+            self.store.requeue_task(
+                task["id"],
+                fresh_enqueue_time=False,
+                event="gpu_removed",
+                detail={"unmanaged_gpus": missing or gpu_indices},
+                close_open_attempt=True,
+                attempt_note="assigned GPU is no longer managed",
+            )
             self._cleanup_exit_code(task["id"])
             return False
 
@@ -578,15 +560,22 @@ class Dispatcher:
         self._set_timeout_deadline(allocation, elapsed=elapsed)
 
     def _recover_running_tasks(self) -> None:
-        """Reattach live running/ tasks or finalize/requeue stale entries."""
-        for task in list_tasks(RUNNING_DIR):
-            task_path = task["_path"]
+        """Reattach live running tasks from SQLite or finalize/requeue stale entries."""
+        for task in self.store.list_tasks("running"):
             task_id = task["id"]
             pid = task.get("pid")
             expected_starttime = task.get("pid_starttime")
 
             if not pid:
-                self._requeue_task(task, task_path, note="running file had no pid")
+                self.store.requeue_task(
+                    task_id,
+                    fresh_enqueue_time=False,
+                    event="recovered",
+                    detail={"reason": "running record had no pid"},
+                    close_open_attempt=True,
+                    attempt_note="running record had no pid",
+                )
+                self.log.warning("Task %s requeued: running record had no pid.", task_id)
                 continue
 
             if process_alive(pid, expected_starttime=expected_starttime):
@@ -601,20 +590,22 @@ class Dispatcher:
             rc = self._read_exit_code(task_id)
             if rc is None:
                 self._finalize_task(
-                    task,
-                    task_path,
+                    task_id,
                     returncode=-3,
                     note="process was gone during dispatcher recovery and no exit code was recorded",
+                    event="recovered_stale",
                 )
                 self.log.warning("Recovered stale task %s as failed (exit code unavailable).", task_id)
             else:
                 if rc == 0:
-                    self._finalize_task(task, task_path, returncode=rc)
+                    self._finalize_task(task_id, returncode=0, event="done")
                 else:
                     self._conclude_failure(
-                        task, task_path, returncode=rc,
+                        task,
+                        returncode=rc,
                         note=task.get("failure_note", ""),
                         retry_eligible=True,
+                        event="failed",
                     )
                 status = "done" if rc == 0 else f"FAILED (rc={rc})"
                 self.log.info("Recovered completed task %s as %s.", task_id, status)
@@ -628,7 +619,7 @@ class Dispatcher:
             if slot.allocation is not None and slot.allocation not in allocations:
                 allocations.append(slot.allocation)
         for allocation in allocations:
-            self._kill_allocation(allocation, requeue=True)
+            self._kill_allocation(allocation, requeue=True, note="GPU removed from pool")
 
     def _kill_allocation(
         self,
@@ -643,7 +634,6 @@ class Dispatcher:
         retry_eligible: bool = False,
         client_conn: socket.socket | None = None,
     ) -> None:
-        """Start (or resolve) the termination of an allocation's task."""
         task = allocation.task
         if task is None or allocation.killing:
             if client_conn is not None:
@@ -689,17 +679,20 @@ class Dispatcher:
         request_action: str | None,
         client_conn: socket.socket | None = None,
     ) -> None:
-        """A reserved-but-not-launched task: no process to kill, just move files."""
+        """A reserved-but-not-launched task: no process to kill, update DB immediately."""
         task = allocation.task
         task_id = task["id"]
-        t_path = task.get("_path")   # still the queue/ file
         location = self._allocation_location(allocation)
         if requeue:
-            self._requeue_task(task, None, fresh_enqueue_time=fresh_enqueue_time)
+            self.store.requeue_task(
+                task_id,
+                fresh_enqueue_time=fresh_enqueue_time,
+                event="deferred" if request_action == "preempt" else "requeued",
+            )
             self.log.info("%s: pending task %s returned to queue.", location, task_id)
         elif fail_without_returncode:
-            self._finalize_task(task, t_path, returncode=None, note=note)
-            self.log.info("%s: pending task %s killed and moved to failed/.", location, task_id)
+            self._finalize_task(task_id, returncode=None, note=note, event="killed")
+            self.log.info("%s: pending task %s killed and moved to failed.", location, task_id)
         self._release_allocation(allocation)
         self._respond_kill_action(
             request_id, client_conn, request_action, task_id, location, allocation,
@@ -722,7 +715,6 @@ class Dispatcher:
     def _advance_pending_kills(self) -> None:
         if not self.pending_kills:
             return
-        # Build the /proc parent map once per tick instead of once per kill.
         ppid_map = proc_ppid_map()
         now = time.monotonic()
 
@@ -752,11 +744,9 @@ class Dispatcher:
                     signal_process_tree(kill.root_pid, alive, signal.SIGKILL)
                     continue
                 else:
-                    # Re-signal each tick to catch children spawned mid-shutdown.
                     signal_process_tree(kill.root_pid, alive, signal.SIGTERM)
                     continue
 
-            # Tree is dead (or we gave up waiting): finalize.
             self.pending_kills.remove(kill)
             self._finalize_killed_allocation(kill)
 
@@ -767,7 +757,7 @@ class Dispatcher:
 
         if allocation.proc is not None:
             try:
-                allocation.proc.poll()   # reap if it exited
+                allocation.proc.poll()
             except Exception:
                 pass
         if allocation.log_fh:
@@ -776,23 +766,32 @@ class Dispatcher:
             except Exception:
                 pass
 
-        t_path = task.get("_path")
         location = self._allocation_location(allocation)
+        metrics = self._build_gpu_metrics(allocation)
         if kill.requeue:
-            self._requeue_task(task, None, fresh_enqueue_time=kill.fresh_enqueue_time)
-            if t_path:
-                t_path.unlink(missing_ok=True)
+            event_name = "deferred" if kill.request_action == "preempt" else "gpu_removed"
+            self.store.requeue_task(
+                task_id,
+                fresh_enqueue_time=kill.fresh_enqueue_time,
+                event=event_name,
+                detail={"location": location, **({"note": kill.note} if kill.note else {})},
+                close_open_attempt=True,
+                attempt_note=kill.note or event_name,
+                gpu_metrics=metrics,
+            )
             self.log.info("%s: task %s killed and re-enqueued.", location, task_id)
         else:
-            self._attach_gpu_metrics(allocation)
+            event_name = "timed_out" if kill.retry_eligible else "killed"
             self._conclude_failure(
-                task, t_path,
+                task,
                 returncode=None,
                 note=kill.note,
                 retry_eligible=kill.retry_eligible,
+                gpu_metrics=metrics,
+                event=event_name,
             )
             self.log.info("%s: task %s killed (%s).", location, task_id,
-                          kill.note or "moved to failed/")
+                          kill.note or "moved to failed")
         self._cleanup_exit_code(task_id)
         allocation.killing = False
         self._release_allocation(allocation)
@@ -857,10 +856,10 @@ class Dispatcher:
             return "CPU"
         return f"GPU(s) {allocation.gpu_indices}"
 
-    def _attach_gpu_metrics(self, allocation: Allocation) -> None:
-        """Fold sampled telemetry into the task dict before it is finalized."""
+    @staticmethod
+    def _build_gpu_metrics(allocation: Allocation) -> dict | None:
         if allocation.metric_samples <= 0:
-            return
+            return None
         metrics = {
             "samples": allocation.metric_samples,
             "peak_mem_mib": int(allocation.metric_peak_mem),
@@ -869,7 +868,7 @@ class Dispatcher:
             metrics["avg_util"] = round(
                 allocation.metric_util_sum / allocation.metric_util_samples, 1
             )
-        allocation.task["gpu_metrics"] = metrics
+        return metrics
 
     # ── Timeouts ──────────────────────────────────────────────────────────────
 
@@ -913,6 +912,8 @@ class Dispatcher:
 
         unique_ids = sorted({task_id for task_id, _ in matches})
         if len(unique_ids) > 1:
+            if task_ref in unique_ids:
+                return self.allocations[task_ref]
             raise ValueError(f"ambiguous task prefix {task_ref!r}: {', '.join(unique_ids)}")
 
         return matches[0][1]
@@ -947,30 +948,11 @@ class Dispatcher:
         if not task_ref:
             raise ValueError("empty task ID")
 
-        running_matches = [
-            (allocation.task.get("id", ""), allocation)
-            for allocation in self.allocations.values()
-            if allocation.task.get("id", "").startswith(task_ref)
-        ]
-        queued_matches = [
-            task
-            for task in self._list_queue()
-            if task.get("id", "").startswith(task_ref)
-            and task.get("id", "") not in self.allocations
-        ]
-        unique_ids = sorted(
-            {task_id for task_id, _ in running_matches}
-            | {task.get("id", "") for task in queued_matches}
-        )
-        if not unique_ids:
-            raise LookupError(f"task not found in running or queue: {task_ref}")
-        if len(unique_ids) > 1:
-            raise ValueError(f"ambiguous task prefix {task_ref!r}: {', '.join(unique_ids)}")
-
-        if running_matches:
-            allocation = running_matches[0][1]
+        task_id = self.store.resolve_task_id_prefix(task_ref, states=("running", "queue"))
+        allocation = self.allocations.get(task_id)
+        if allocation is not None:
             if allocation.killing:
-                raise ValueError(f"task {allocation.task.get('id', '?')} is already being killed")
+                raise ValueError(f"task {task_id} is already being killed")
             self._kill_allocation(
                 allocation,
                 requeue=False,
@@ -982,15 +964,13 @@ class Dispatcher:
             )
             return
 
-        task = queued_matches[0]
-        task_id = task["id"]
         self._finalize_task(
-            task,
-            task["_path"],
+            task_id,
             returncode=None,
             note="killed before start via gpu-scheduler kill",
+            event="killed",
         )
-        self.log.info("Queued task %s killed and moved to failed/.", task_id)
+        self.log.info("Queued task %s killed and moved to failed.", task_id)
         self._respond_action(
             request_id,
             client_conn,
@@ -1007,44 +987,13 @@ class Dispatcher:
         *,
         client_conn: socket.socket | None = None,
     ) -> None:
-        task_ref = str(task_ref).strip()
-        if not task_ref:
-            raise ValueError("empty task ID")
-
-        queued = [
-            t for t in self._list_queue()
-            if t.get("id", "").startswith(task_ref)
-        ]
-        if not queued:
-            running = [
-                alloc.task.get("id", "")
-                for alloc in self.allocations.values()
-                if not alloc.pending and alloc.task.get("id", "").startswith(task_ref)
-            ]
-            if running:
-                raise PermissionError(f"{task_ref}: task is currently RUNNING – cannot delete.")
-            raise LookupError(f"{task_ref}: not found in queue.")
-
-        unique_ids = sorted({t["id"] for t in queued})
-        if len(unique_ids) > 1:
-            raise ValueError(f"{task_ref}: ambiguous prefix, matches: {', '.join(unique_ids)}")
-
-        task = queued[0]
-        task_id = task["id"]
-        # Release any PendingLaunch reservation immediately so its GPU frees up.
-        pending_alloc = self.allocations.get(task_id)
-        if pending_alloc is not None:
-            if not pending_alloc.pending:
-                raise PermissionError(f"{task_ref}: task is currently RUNNING – cannot delete.")
-            self._release_allocation(pending_alloc)
-
-        task["_path"].unlink(missing_ok=True)
-        self._drain.clear_task(task_id)
-        cascaded = cascade_fail_dependents({task_id}, reason_prefix="dependency deleted")
-        for dep_id, _note in cascaded:
-            dep_alloc = self.allocations.get(dep_id)
-            if dep_alloc is not None and dep_alloc.pending:
-                self._release_allocation(dep_alloc)
+        task_id, cascaded = self.store.delete_queued_task(task_ref)
+        # Release any PendingLaunch reservation for the deleted task or its dependents.
+        for tid in [task_id, *(dep_id for dep_id, _ in cascaded)]:
+            alloc = self.allocations.get(tid)
+            if alloc is not None and alloc.pending:
+                self._release_allocation(alloc)
+            self._drain.clear_task(tid)
         self.log.info("Deleted queued task %s (%d cascaded).", task_id, len(cascaded))
         self._respond_action(
             request_id,
@@ -1061,14 +1010,10 @@ class Dispatcher:
         *,
         client_conn: socket.socket | None = None,
     ) -> None:
-        # Cancel any pending launches first so their GPU reservations release immediately.
         for launch in list(self.pending_launches):
             self._release_allocation(launch.allocation)
-        queue_files = [p for p in QUEUE_DIR.glob("*.json") if not p.name.startswith(".")]
-        for f in queue_files:
-            f.unlink(missing_ok=True)
+        n = self.store.clear_queue()
         self._drain.prune(set(), set(self.gpus.keys()))
-        n = len(queue_files)
         self.log.info("Cleared %d queued task(s).", n)
         self._respond_action(
             request_id,
@@ -1085,7 +1030,8 @@ class Dispatcher:
         *,
         client_conn: socket.socket | None = None,
     ) -> None:
-        task_id, queued = retry_failed_task(task_ref)
+        task_id, queued = self.store.retry_failed_task(task_ref)
+        self._cleanup_exit_code(task_id)
         self.log.info("Retried failed task %s at priority %s.", task_id, queued.get("priority", 0))
         self._respond_action(
             request_id,
@@ -1104,9 +1050,7 @@ class Dispatcher:
         *,
         client_conn: socket.socket | None = None,
     ) -> None:
-        task_id, old_priority, new_priority = set_queued_task_priority(task_ref, priority)
-        # If this task was reserved in a PendingLaunch, drop the reservation so
-        # the updated priority is honored on the next dispatch pass.
+        task_id, old_priority, new_priority = self.store.set_priority(task_ref, priority)
         alloc = self.allocations.get(task_id)
         if alloc is not None and alloc.pending:
             self._release_allocation(alloc)
@@ -1121,7 +1065,6 @@ class Dispatcher:
         )
 
     def _request_expired(self, request: dict) -> bool:
-        """A leftover request must not fire long after the user issued it."""
         created = parse_iso(request.get("created_at"))
         if created is None:
             return False
@@ -1164,13 +1107,12 @@ class Dispatcher:
             else:
                 raise ValueError(f"unknown dispatcher request action: {action}")
         except Exception as exc:
-            error_kind = type(exc).__name__
             self._respond_action(
                 request_id,
                 client_conn,
                 ok=False,
                 message=str(exc),
-                error_kind=error_kind,
+                error_kind=type(exc).__name__,
             )
             self.log.warning("Dispatcher request %s (%s) failed: %s", request_id or "ipc", action, exc)
 
@@ -1227,7 +1169,6 @@ class Dispatcher:
             cmd.append(str(warmup_gb))
 
         warmup_log = LOGS_DIR / f"warmup_gpu{gpu.index}.log"
-        # Cap warmup log growth by truncating on restart once it exceeds 2 MiB.
         mode = "a"
         try:
             if warmup_log.exists() and warmup_log.stat().st_size > WARMUP_LOG_MAX_BYTES:
@@ -1249,7 +1190,7 @@ class Dispatcher:
             log_fh.close()
             gpu.warmup_proc = proc
             gpu.warmup_stop_deadline = None
-            gpu.reset_gate()   # warmup occupies VRAM again
+            gpu.reset_gate()
             write_file_atomic(_warmup_pid_file(gpu.index), str(proc.pid) + "\n")
             label = f"{warmup_gb:.0f} GB" if warmup_gb > 0 else "auto (80% free VRAM)"
             self.log.info("GPU %d: warmup started (PID %d, target=%s).",
@@ -1263,7 +1204,6 @@ class Dispatcher:
             self.log.error("GPU %d: failed to start warmup: %s", gpu.index, exc)
 
     def _request_warmup_stop(self, gpu: GPU) -> None:
-        """Begin async warmup shutdown; _advance_gpu_gate watches it exit."""
         proc = gpu.warmup_proc
         if proc is None or gpu.warmup_stop_deadline is not None:
             return
@@ -1271,7 +1211,6 @@ class Dispatcher:
         terminate_process_group(proc, signal.SIGTERM)
 
     def _retire_warmup(self, gpu: GPU) -> None:
-        """Detach a warmup process (GPU removed / warmup disabled); reap gracefully."""
         proc = gpu.warmup_proc
         gpu.warmup_proc = None
         gpu.warmup_stop_deadline = None
@@ -1295,7 +1234,6 @@ class Dispatcher:
         self._dying_warmups = still_dying
 
     def _stop_warmup_blocking(self, gpu: GPU) -> None:
-        """Shutdown-path only: synchronously stop a warmup process."""
         proc = gpu.warmup_proc
         if proc is None:
             return
@@ -1315,7 +1253,6 @@ class Dispatcher:
         self.log.info("GPU %d: warmup stopped.", gpu.index)
 
     def _ensure_warmups_alive(self) -> None:
-        """Reap warmup processes that crashed; main loop restarts them later."""
         for gpu in self.gpus.values():
             proc = gpu.warmup_proc
             if proc is None or proc.poll() is None:
@@ -1346,13 +1283,8 @@ class Dispatcher:
     # ── GPU readiness gate ────────────────────────────────────────────────────
 
     def _advance_gpu_gate(self, gpu: GPU) -> str:
-        """Advance one GPU's idle->busy readiness gate.
-
-        Returns "ready", "wait", or "timeout". Never blocks.
-        """
         now = time.monotonic()
 
-        # 1. Warmup must be fully gone before its VRAM can be considered free.
         proc = gpu.warmup_proc
         if proc is not None:
             if proc.poll() is not None:
@@ -1416,20 +1348,19 @@ class Dispatcher:
         if not self.pending_launches:
             return
 
-        # Release reservations immediately if a task was deleted externally from queue/.
+        # Release reservations immediately if a task left state='queue' externally.
         for launch in list(self.pending_launches):
-            task_path = launch.task.get("_path")
-            if task_path is not None and not task_path.exists():
+            tid = launch.task["id"]
+            if self.store.get_task_state(tid) != "queue":
                 self.log.info(
-                    "Task %s removed from queue while pending launch; releasing reservation.",
-                    launch.task.get("id", "?"),
+                    "Task %s no longer queued while pending launch; releasing reservation.",
+                    tid,
                 )
                 self._release_allocation(launch.allocation)
 
         if not self.pending_launches:
             return
 
-        # Advance each gated GPU at most once per tick.
         gate_results: dict[int, str] = {}
         for launch in self.pending_launches:
             for gpu in launch.gpus:
@@ -1454,30 +1385,6 @@ class Dispatcher:
 
     # ── Task selection ────────────────────────────────────────────────────────
 
-    def _list_queue(self) -> list[dict]:
-        return self._queue_cache.list_tasks(QUEUE_DIR)
-
-    def _highest_ready_priority_tasks(self, done_ids: set) -> list[dict]:
-        """Ready queued tasks in FIFO order for the best currently-ready priority."""
-        ready: list[dict] = []
-        target_priority = None
-        for task in sorted_queue(self._list_queue()):
-            if task.get("id") in self.allocations:
-                continue   # reserved by a pending launch
-            deps = task.get("depends_on") or []
-            if not all(d in done_ids for d in deps):
-                continue
-            try:
-                priority = int(task.get("priority", 0))
-            except (TypeError, ValueError):
-                priority = 0
-            if target_priority is None:
-                target_priority = priority
-            elif priority != target_priority:
-                break
-            ready.append(task)
-        return ready
-
     def _gpu_count_failure(self, task: dict) -> tuple[int | None, str | None]:
         if is_cpu_task(task):
             return 0, None
@@ -1489,38 +1396,13 @@ class Dispatcher:
             return None, f"invalid gpu_count: {gpu_count}; must be >= 1"
         return gpu_count, None
 
-    def _reap_dead_deps(self, failed_ids: set, known_ids: set) -> None:
-        """Transitively cascade-fail queued tasks depending on failed/missing tasks."""
-        failed = set(failed_ids)
-        while True:
-            progress = False
-            for task in self._list_queue():
-                if task.get("id") in self.allocations:
-                    continue
-                deps = task.get("depends_on") or []
-                dead = [d for d in deps if d in failed]
-                missing = [d for d in deps if d not in known_ids]
-                if dead:
-                    note = "dependency failed: " + ", ".join(dead)
-                    self._fail_task(task, task["_path"], returncode=-2, note=note)
-                    self.log.warning("Task %s cascade-failed (%s).", task["id"], note)
-                    failed.add(task["id"])
-                    progress = True
-                elif missing:
-                    note = "dependency missing: " + ", ".join(missing)
-                    self._fail_task(task, task["_path"], returncode=-2, note=note)
-                    self.log.warning("Task %s cascade-failed (%s).", task["id"], note)
-                    failed.add(task["id"])
-                    progress = True
-            if not progress:
-                break
-
-    def _select_ready_task_and_gpus(self, done_ids: set) -> tuple[dict, list[GPU]] | None:
-        """Pick a ready task that fits, allowing backfill only within one priority."""
+    def _select_ready_task_and_gpus(self) -> tuple[dict, list[GPU]] | None:
         blocked_gpus = self._blocked_gpus_from_kills()
         drain_after = self.config.get("multi_gpu_drain_sec", 0.0)
         while True:
-            ready_tasks = self._highest_ready_priority_tasks(done_ids)
+            ready_tasks = self.store.highest_ready_priority_tasks(
+                exclude_ids=set(self.allocations.keys())
+            )
             if not ready_tasks:
                 return None
 
@@ -1529,14 +1411,14 @@ class Dispatcher:
             for task in ready_tasks:
                 schema_err = validate_task_for_launch(task)
                 if schema_err:
-                    self._fail_task(task, task["_path"], returncode=-1, note=schema_err)
+                    self._finalize_task(task["id"], returncode=-1, note=schema_err, event="failed")
                     self.log.warning("Task %s failed validation: %s.", task.get("id", "?"), schema_err)
                     failed_invalid = True
                     continue
 
                 gpu_count, failure = self._gpu_count_failure(task)
                 if failure:
-                    self._fail_task(task, task["_path"], returncode=-1, note=failure)
+                    self._finalize_task(task["id"], returncode=-1, note=failure, event="failed")
                     self.log.warning("Task %s failed before dispatch: %s.", task["id"], failure)
                     failed_invalid = True
                     continue
@@ -1575,22 +1457,20 @@ class Dispatcher:
         if paused:
             return
 
-        done_ids   = task_ids_in(DONE_DIR)
-        failed_ids = task_ids_in(FAILED_DIR)
-        known_ids  = task_ids_in_all_state_dirs()
-        self._reap_dead_deps(failed_ids, known_ids)
+        for tid, note in self.store.reap_dead_deps(exclude_ids=set(self.allocations.keys())):
+            self.log.warning("Task %s cascade-failed (%s).", tid, note)
 
         while self._running:
-            selection = self._select_ready_task_and_gpus(done_ids)
+            selection = self._select_ready_task_and_gpus()
             if selection is None:
                 break
             task, gpus = selection
             self._begin_launch(task, gpus)
-        queued_ids = {t.get("id", "") for t in self._list_queue()}
+
+        queued_ids = self.store.all_task_ids(states=("queue",))
         self._drain.prune(queued_ids, set(self.gpus.keys()))
 
     def _begin_launch(self, task: dict, gpus: list[GPU]) -> None:
-        """Reserve slots for a task and queue it behind its GPUs' readiness gates."""
         gpu_indices = [gpu.index for gpu in gpus]
         allocation = Allocation(task, gpu_indices, proc=None, pid=None, log_fh=None)
         allocation.pending = True
@@ -1623,12 +1503,11 @@ class Dispatcher:
     def _start_task(self, launch: PendingLaunch) -> None:
         allocation = launch.allocation
         task       = launch.task
-        task_path  = task["_path"]
 
         schema_err = validate_task_for_launch(task)
         if schema_err:
-            self.log.error("Task %s invalid: %s – moving to failed/.", task.get("id", "?"), schema_err)
-            self._fail_task(task, task_path, returncode=-1, note=schema_err)
+            self.log.error("Task %s invalid: %s – moving to failed.", task.get("id", "?"), schema_err)
+            self._finalize_task(task["id"], returncode=-1, note=schema_err, event="failed")
             self._release_allocation(allocation)
             return
 
@@ -1639,48 +1518,27 @@ class Dispatcher:
         gpu_indices = [gpu.index for gpu in launch.gpus]
         gpu_count   = len(gpu_indices)
 
+        if self.store.get_task_state(task_id) != "queue":
+            self.log.info("Task %s disappeared before it could be claimed.", task_id)
+            self._release_allocation(allocation)
+            return
+
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         EXIT_CODES_DIR.mkdir(parents=True, exist_ok=True)
-        RUNNING_DIR.mkdir(parents=True, exist_ok=True)
 
         log_file = LOGS_DIR / f"{task_id}.log"
         exit_code_file = self._exit_code_file(task_id)
 
         if not Path(script).is_file():
             self.log.error(
-                "Task %s: script not found: %s – moving to failed/.", task_id, script
+                "Task %s: script not found: %s – moving to failed.", task_id, script
             )
-            self._fail_task(task, task_path, returncode=-1,
-                            note=f"script not found: {script}")
+            self._finalize_task(
+                task_id, returncode=-1, note=f"script not found: {script}", event="failed"
+            )
             self._release_allocation(allocation)
             return
 
-        running_info = {k: v for k, v in task.items() if not k.startswith("_")}
-        running_info["start_time"] = iso_now()
-        running_info["gpu_count"] = gpu_count
-        running_info["gpu_indices"] = gpu_indices
-        if gpu_indices:
-            running_info["gpu_index"] = gpu_indices[0]
-        else:
-            running_info["cpu"] = True
-            running_info.pop("gpu_index", None)
-        running_path = RUNNING_DIR / f"{task_id}.json"
-        if running_path.exists():
-            self.log.error("Task %s: running file already exists; leaving queued.", task_id)
-            self._release_allocation(allocation)
-            return
-        try:
-            task_path.rename(running_path)
-        except FileNotFoundError:
-            self.log.info("Task %s disappeared before it could be claimed.", task_id)
-            self._release_allocation(allocation)
-            return
-        except Exception as exc:
-            self.log.error("Task %s: failed to claim queue file: %s", task_id, exc)
-            self._release_allocation(allocation)
-            return
-
-        write_task(RUNNING_DIR, running_info)
         self._cleanup_exit_code(task_id)
 
         env = os.environ.copy()
@@ -1702,7 +1560,7 @@ class Dispatcher:
             'exit "$rc"'
         )
 
-        # Preserve prior failure output across auto-retries by appending with a banner.
+        start_time = iso_now()
         attempt = int(task.get("attempt", 0) or 0)
         max_retries = int(task.get("max_retries", 0) or 0)
         log_mode = "a" if attempt > 0 else "w"
@@ -1714,7 +1572,7 @@ class Dispatcher:
                 banner = (
                     f"\n=== gpu-scheduler: retry attempt {attempt}"
                     + (f"/{max_retries}" if max_retries else "")
-                    + f" ({running_info['start_time']}) ===\n"
+                    + f" ({start_time}) ===\n"
                 )
                 log_fh.write(banner)
                 log_fh.flush()
@@ -1727,25 +1585,37 @@ class Dispatcher:
                 start_new_session=True,
             )
         except Exception as exc:
-            location = "CPU" if is_cpu_task(running_info) else f"GPU(s) {gpu_indices}"
+            location = "CPU" if is_cpu_task(task) else f"GPU(s) {gpu_indices}"
             self.log.error("%s: failed to start task %s: %s", location, task_id, exc)
             try:
                 if log_fh:
                     log_fh.close()
             except Exception:
                 pass
-            failed_info = {k: v for k, v in running_info.items() if not k.startswith("_")}
-            self._fail_task(failed_info, running_path, returncode=-1, note=str(exc))
+            self._finalize_task(task_id, returncode=-1, note=str(exc), event="failed")
             self._release_allocation(allocation)
             return
 
         pid_starttime = process_starttime(proc.pid)
-        running_info["pid"] = proc.pid
-        if pid_starttime is not None:
-            running_info["pid_starttime"] = pid_starttime
-        running_path = write_task(RUNNING_DIR, running_info)
+        running_info = self.store.claim_for_running(
+            task_id,
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            gpu_count=gpu_count,
+            cpu=is_cpu_task(task) or not gpu_indices,
+            pid=proc.pid,
+            pid_starttime=pid_starttime,
+        )
+        if running_info is None:
+            # Extremely rare: task was deleted offline between pre-check and claim.
+            terminate_process_group(proc, signal.SIGKILL)
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+            self._release_allocation(allocation)
+            return
 
-        running_info["_path"] = running_path
         allocation.task = running_info
         allocation.proc = proc
         allocation.pid = proc.pid
@@ -1761,9 +1631,6 @@ class Dispatcher:
                 "GPU(s) %s: started task %s (PID %d, %d GPU%s requested).",
                 gpu_indices, task_id, proc.pid, gpu_count, "" if gpu_count == 1 else "s",
             )
-
-    def _fail_task(self, task: dict, task_path: Path, returncode: int, note: str = "") -> None:
-        self._finalize_task(task, task_path, returncode=returncode, note=note)
 
     def _check_running_tasks(self) -> None:
         """Collect finished tasks and free their slots."""
@@ -1789,7 +1656,6 @@ class Dispatcher:
                 else:
                     rc = recorded_rc
             task_id = task["id"]
-            t_path = task["_path"]
 
             if allocation.log_fh:
                 try:
@@ -1797,14 +1663,18 @@ class Dispatcher:
                 except Exception:
                     pass
 
-            self._attach_gpu_metrics(allocation)
+            metrics = self._build_gpu_metrics(allocation)
             if rc == 0:
-                self._finalize_task(task, t_path, returncode=rc)
+                self._finalize_task(task_id, returncode=0, gpu_metrics=metrics, event="done")
                 self.log.info("%s: task %s done.", self._allocation_location(allocation), task_id)
             else:
                 self._conclude_failure(
-                    task, t_path, returncode=rc,
-                    note=task.get("failure_note", ""), retry_eligible=True,
+                    task,
+                    returncode=rc,
+                    note=task.get("failure_note", ""),
+                    retry_eligible=True,
+                    gpu_metrics=metrics,
+                    event="failed",
                 )
                 self.log.info(
                     "%s: task %s FAILED (rc=%d).",
@@ -1828,7 +1698,6 @@ class Dispatcher:
             self.log.warning("Could not remove pid file %s.", PID_FILE)
 
     def _sleep_interruptible(self, seconds: float) -> None:
-        """Sleep up to *seconds*, waking immediately on signals or IPC traffic."""
         if not self._running or self._reload_requested or self._control_requested:
             return
         timeout = max(0.0, seconds)
@@ -1870,29 +1739,15 @@ class Dispatcher:
         if self._reload_requested:
             self._apply_reload()
 
-        # 1. Reap detached warmups and collect finished tasks.
         self._reap_dying_warmups()
         self._check_running_tasks()
-
-        # 2. Enforce per-task timeouts and advance in-flight kills.
         self._check_timeouts()
         self._advance_pending_kills()
-
-        # 3. Apply user IPC / file requests before dispatching more queued work.
         self._process_dispatcher_requests()
-
-        # 4. Reap crashed warmup processes.
         self._ensure_warmups_alive()
-
-        # 5. Advance reserved launches through their readiness gates.
         self._advance_pending_launches()
-
-        # 6. Dispatch queued tasks to available GPU slots, then push the
-        #    new reservations through their gates (gate-free launches start this tick).
         self._dispatch_queued()
         self._advance_pending_launches()
-
-        # 7. Warmup goes on whatever is still idle *after* dispatch.
         self._start_idle_warmups()
 
         self._metrics.tick(
@@ -1944,7 +1799,7 @@ class Dispatcher:
                     kill.client_conn = None
             self._ipc.close()
             self._close_wakeup_pipe()
-            # Running tasks are left alive; they will finish on their own.
+            self.store.close(checkpoint=True)
             self._remove_pid()
             if self._lock_fh is not None:
                 try:
