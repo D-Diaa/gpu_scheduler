@@ -518,7 +518,7 @@ class HardeningIntegrationTests(unittest.TestCase):
                 env=env, text=True, capture_output=True, timeout=5,
             )
             self.assertEqual(ver.returncode, 0)
-            self.assertIn("2.0.0", ver.stdout)
+            self.assertIn("2.1.0", ver.stdout)
 
             un = subprocess.run(
                 ["bash", str(REPO / "uninstall.sh"), "--purge"],

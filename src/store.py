@@ -30,7 +30,7 @@ from pathlib import Path
 
 from tasks import is_cpu_task, iso_now, parse_iso, safe_priority, task_gpu_indices
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 NETWORK_FS_TYPES = frozenset({
     "nfs",
@@ -137,6 +137,37 @@ CREATE INDEX IF NOT EXISTS idx_task_events_task
     ON task_events (task_id, id);
 """
 
+_SCHEMA_V2_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS task_tags (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    tag     TEXT NOT NULL,
+    PRIMARY KEY (task_id, tag)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_tags_tag
+    ON task_tags (tag, task_id);
+
+CREATE TABLE IF NOT EXISTS task_groups (
+    id          TEXT PRIMARY KEY,
+    max_running INTEGER,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_group
+    ON tasks (group_id, state)
+    WHERE group_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_tasks_name
+    ON tasks (name)
+    WHERE name IS NOT NULL;
+"""
+
+_V2_TASK_COLUMNS = (
+    ("name", "TEXT"),
+    ("group_id", "TEXT"),
+    ("vram_mb", "INTEGER"),
+)
+
 
 def resolve_db_path(scheduler_home: Path, cfg: dict | None = None) -> Path:
     """Resolve SQLite DB path: GPU_SCHEDULER_DB > config['db_path'] > state.db."""
@@ -194,7 +225,12 @@ def _loads_json(text: str | None, default):
         return default
 
 
-def _row_to_task(row: sqlite3.Row, deps: list[str] | None = None) -> dict:
+def _row_to_task(
+    row: sqlite3.Row,
+    deps: list[str] | None = None,
+    tags: list[str] | None = None,
+    max_running: int | None = None,
+) -> dict:
     """Convert a SQLite ``tasks`` row into the canonical task dictionary."""
     task: dict = {
         "id": row["id"],
@@ -205,6 +241,17 @@ def _row_to_task(row: sqlite3.Row, deps: list[str] | None = None) -> dict:
         "enqueue_time": row["enqueue_time"],
         "gpu_count": int(row["gpu_count"]),
     }
+    cols = row.keys()
+    if "name" in cols and row["name"]:
+        task["name"] = row["name"]
+    if "group_id" in cols and row["group_id"]:
+        task["group_id"] = row["group_id"]
+    if "vram_mb" in cols and row["vram_mb"] is not None:
+        task["vram_mb"] = int(row["vram_mb"])
+    if tags:
+        task["tags"] = list(tags)
+    if max_running is not None and max_running > 0:
+        task["max_running"] = int(max_running)
     if row["cpu"]:
         task["cpu"] = True
     if row["exclusive"]:
@@ -339,6 +386,22 @@ class TaskStore:
                     cur.execute(stmt)
             cur.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (1, iso_now()),
+            )
+            # Forward migration v1 -> v2 (safe on both fresh and existing v2.0 DBs).
+            existing_cols = {
+                row["name"]
+                for row in cur.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            for col_name, col_type in _V2_TASK_COLUMNS:
+                if col_name not in existing_cols:
+                    cur.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
+            for stmt in _SCHEMA_V2_TABLES_SQL.split(";"):
+                stmt = stmt.strip()
+                if stmt:
+                    cur.execute(stmt)
+            cur.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (SCHEMA_VERSION, iso_now()),
             )
 
@@ -409,12 +472,55 @@ class TaskStore:
                 by_task[r["task_id"]].append(r["dep_id"])
         return by_task
 
+    def _tags_for_tasks(self, cur: sqlite3.Cursor, task_ids: list[str]) -> dict[str, list[str]]:
+        if not task_ids:
+            return {}
+        by_task: dict[str, list[str]] = defaultdict(list)
+        for start in range(0, len(task_ids), 900):
+            chunk = task_ids[start : start + 900]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = cur.execute(
+                f"SELECT task_id, tag FROM task_tags WHERE task_id IN ({placeholders}) ORDER BY tag ASC",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                by_task[r["task_id"]].append(r["tag"])
+        return by_task
+
+    def _group_limits_for_ids(self, cur: sqlite3.Cursor, group_ids: list[str]) -> dict[str, int]:
+        unique = [g for g in dict.fromkeys(group_ids) if g]
+        if not unique:
+            return {}
+        limits: dict[str, int] = {}
+        for start in range(0, len(unique), 900):
+            chunk = unique[start : start + 900]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = cur.execute(
+                f"SELECT id, max_running FROM task_groups WHERE id IN ({placeholders}) AND max_running IS NOT NULL",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                if r["max_running"] is not None and int(r["max_running"]) > 0:
+                    limits[r["id"]] = int(r["max_running"])
+        return limits
+
     def _hydrate_rows(self, cur: sqlite3.Cursor, rows: list[sqlite3.Row]) -> list[dict]:
         if not rows:
             return []
         ids = [r["id"] for r in rows]
         deps_map = self._deps_for_tasks(cur, ids)
-        return [_row_to_task(r, deps_map.get(r["id"])) for r in rows]
+        tags_map = self._tags_for_tasks(cur, ids)
+        group_ids = [r["group_id"] for r in rows if r["group_id"]]
+        limits_map = self._group_limits_for_ids(cur, group_ids)
+        return [
+            _row_to_task(
+                r,
+                deps_map.get(r["id"]),
+                tags_map.get(r["id"]),
+                limits_map.get(r["group_id"]) if r["group_id"] else None,
+            )
+            for r in rows
+        ]
 
     @staticmethod
     def _log_event(cur: sqlite3.Cursor, task_id: str, event: str, detail: dict | None = None, ts: str | None = None) -> None:
@@ -455,6 +561,7 @@ class TaskStore:
         now = iso_now()
         ids: list[str] = []
         with self.write_tx() as cur:
+            seen_groups: dict[str, int | None] = {}
             for task in tasks:
                 task_id = str(task["id"])
                 if not task_id or "/" in task_id or "\\" in task_id or task_id in {".", ".."}:
@@ -463,14 +570,29 @@ class TaskStore:
                 gpu_indices = task_gpu_indices(task)
                 env_dict = task.get("env") or {}
                 metrics = task.get("gpu_metrics")
+                raw_name = task.get("name")
+                name_val = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else None
+                raw_group = task.get("group_id")
+                group_val = str(raw_group).strip() if isinstance(raw_group, str) and raw_group.strip() else None
+                vram_val = None
+                if not is_cpu_task(task) and task.get("vram_mb") is not None:
+                    vram_val = int(task["vram_mb"])
+                raw_limit = task.get("max_running")
+                limit_val = int(raw_limit) if raw_limit is not None else None
+                if group_val:
+                    prev = seen_groups.get(group_val)
+                    if limit_val is not None or group_val not in seen_groups:
+                        seen_groups[group_val] = limit_val if limit_val is not None else prev
+
                 cur.execute(
                     """
                     INSERT INTO tasks (
                         id, state, script, workdir, env_json, priority, enqueue_time,
                         start_time, end_time, gpu_count, gpu_indices_json, cpu, exclusive,
                         timeout, max_retries, attempt, array_index, pid, pid_starttime,
-                        returncode, failure_note, last_failure, gpu_metrics_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        returncode, failure_note, last_failure, gpu_metrics_json, updated_at,
+                        name, group_id, vram_mb
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -497,6 +619,9 @@ class TaskStore:
                         task.get("last_failure") or None,
                         json.dumps(metrics) if isinstance(metrics, dict) and metrics else None,
                         now,
+                        name_val,
+                        group_val,
+                        vram_val,
                     ),
                 )
                 deps = task.get("depends_on") or []
@@ -505,18 +630,46 @@ class TaskStore:
                         "INSERT OR IGNORE INTO task_deps (task_id, dep_id) VALUES (?, ?)",
                         (task_id, str(dep_id)),
                     )
-                self._log_event(
-                    cur,
-                    task_id,
-                    event,
-                    {
-                        "priority": safe_priority(task),
-                        "gpu_count": 0 if is_cpu_task(task) else int(task.get("gpu_count", 1)),
-                        **({"array_index": int(task["array_index"])} if task.get("array_index") is not None else {}),
-                    },
-                    ts=now,
-                )
+                tags = task.get("tags") or []
+                for tag in dict.fromkeys(tags):
+                    tag_s = str(tag).strip()
+                    if tag_s:
+                        cur.execute(
+                            "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)",
+                            (task_id, tag_s),
+                        )
+                ev_detail: dict = {
+                    "priority": safe_priority(task),
+                    "gpu_count": 0 if is_cpu_task(task) else int(task.get("gpu_count", 1)),
+                }
+                if task.get("array_index") is not None:
+                    ev_detail["array_index"] = int(task["array_index"])
+                if vram_val is not None:
+                    ev_detail["vram_mb"] = vram_val
+                if group_val:
+                    ev_detail["group_id"] = group_val
+                if name_val:
+                    ev_detail["name"] = name_val
+                if tags:
+                    ev_detail["tags"] = sorted({str(t).strip() for t in tags if str(t).strip()})
+                self._log_event(cur, task_id, event, ev_detail, ts=now)
                 ids.append(task_id)
+
+            for gid, max_run in seen_groups.items():
+                if max_run is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO task_groups (id, max_running, created_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET max_running = excluded.max_running
+                        """,
+                        (gid, max_run, now),
+                    )
+                else:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO task_groups (id, max_running, created_at) VALUES (?, NULL, ?)",
+                        (gid, now),
+                    )
         return ids
 
     # ── Reads & Queries ───────────────────────────────────────────────────────
@@ -526,8 +679,7 @@ class TaskStore:
         row = cur.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             return None
-        deps_map = self._deps_for_tasks(cur, [task_id])
-        task = _row_to_task(row, deps_map.get(task_id))
+        task = self._hydrate_rows(cur, [row])[0]
         task["_state"] = row["state"]
         return task
 
@@ -540,8 +692,7 @@ class TaskStore:
         row = cur.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             return None
-        deps_map = self._deps_for_tasks(cur, [task_id])
-        task = _row_to_task(row, deps_map.get(task_id))
+        task = self._hydrate_rows(cur, [row])[0]
         task["_state"] = row["state"]
         attempt_rows = cur.execute(
             "SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt_num ASC, id ASC",
@@ -612,6 +763,8 @@ class TaskStore:
         limit: int | None = None,
         script: str | None = None,
         since: str | None = None,
+        group: str | None = None,
+        tag: str | None = None,
     ) -> list[dict]:
         clauses = ["state = ?"]
         params: list = [state]
@@ -622,6 +775,12 @@ class TaskStore:
             time_col = "end_time" if state in ("done", "failed") else ("start_time" if state == "running" else "enqueue_time")
             clauses.append(f"COALESCE({time_col}, enqueue_time) >= ?")
             params.append(since)
+        if group:
+            clauses.append("group_id = ?")
+            params.append(group)
+        if tag:
+            clauses.append("EXISTS (SELECT 1 FROM task_tags tg WHERE tg.task_id = tasks.id AND tg.tag = ?)")
+            params.append(tag)
 
         if state == "queue":
             order = "priority ASC, enqueue_time ASC, id ASC"
@@ -640,6 +799,129 @@ class TaskStore:
         cur = self._conn.cursor()
         rows = cur.execute(sql, params).fetchall()
         return self._hydrate_rows(cur, rows)
+
+    def get_group_limits(self) -> dict[str, int]:
+        """Return ``{group_id: max_running}`` for all groups with an active concurrency cap."""
+        rows = self._conn.execute(
+            "SELECT id, max_running FROM task_groups WHERE max_running IS NOT NULL AND max_running > 0"
+        ).fetchall()
+        return {str(r["id"]): int(r["max_running"]) for r in rows}
+
+    def set_group_limit(self, group_id: str, max_running: int | None) -> bool:
+        """Set or clear a group's max_running cap. Returns False if group does not exist."""
+        gid = str(group_id).strip()
+        if not gid:
+            raise ValueError("empty group ID")
+        if max_running is not None and int(max_running) < 1:
+            raise ValueError("max_running must be >= 1")
+        now = iso_now()
+        with self.write_tx() as cur:
+            exists = cur.execute(
+                "SELECT 1 FROM task_groups WHERE id = ? UNION SELECT 1 FROM tasks WHERE group_id = ? LIMIT 1",
+                (gid, gid),
+            ).fetchone()
+            if exists is None:
+                return False
+            cur.execute(
+                """
+                INSERT INTO task_groups (id, max_running, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET max_running = excluded.max_running
+                """,
+                (gid, int(max_running) if max_running is not None else None, now),
+            )
+            return True
+
+    def list_groups(self) -> list[dict]:
+        """Return per-group summary rows (counts by state, max_running, tags)."""
+        cur = self._conn.cursor()
+        rows = cur.execute(
+            """
+            SELECT t.group_id,
+                   SUM(CASE WHEN t.state = 'running' THEN 1 ELSE 0 END) AS running,
+                   SUM(CASE WHEN t.state = 'queue'   THEN 1 ELSE 0 END) AS queue,
+                   SUM(CASE WHEN t.state = 'done'    THEN 1 ELSE 0 END) AS done,
+                   SUM(CASE WHEN t.state = 'failed'  THEN 1 ELSE 0 END) AS failed,
+                   COUNT(*) AS total,
+                   MIN(t.enqueue_time) AS first_enqueue,
+                   MAX(t.updated_at) AS latest_update,
+                   g.max_running AS max_running
+              FROM tasks t
+         LEFT JOIN task_groups g ON g.id = t.group_id
+             WHERE t.group_id IS NOT NULL
+             GROUP BY t.group_id
+             ORDER BY MAX(t.updated_at) DESC, t.group_id ASC
+            """
+        ).fetchall()
+        if not rows:
+            return []
+        tag_rows = cur.execute(
+            """
+            SELECT DISTINCT t.group_id, tg.tag
+              FROM tasks t
+              JOIN task_tags tg ON tg.task_id = t.id
+             WHERE t.group_id IS NOT NULL
+             ORDER BY tg.tag ASC
+            """
+        ).fetchall()
+        tags_by_group: dict[str, list[str]] = defaultdict(list)
+        for tr in tag_rows:
+            tags_by_group[tr["group_id"]].append(tr["tag"])
+
+        out: list[dict] = []
+        for r in rows:
+            gid = r["group_id"]
+            out.append({
+                "group_id": gid,
+                "running": int(r["running"] or 0),
+                "queue": int(r["queue"] or 0),
+                "done": int(r["done"] or 0),
+                "failed": int(r["failed"] or 0),
+                "total": int(r["total"] or 0),
+                "max_running": int(r["max_running"]) if r["max_running"] is not None else None,
+                "tags": tags_by_group.get(gid, []),
+                "first_enqueue": r["first_enqueue"],
+                "latest_update": r["latest_update"],
+            })
+        return out
+
+    @staticmethod
+    def _filter_where(
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        states: tuple[str, ...] | None = None,
+    ) -> tuple[str, list]:
+        clauses: list[str] = []
+        params: list = []
+        if states:
+            placeholders = ",".join("?" for _ in states)
+            clauses.append(f"state IN ({placeholders})")
+            params.extend(states)
+        if group:
+            clauses.append("group_id = ?")
+            params.append(group)
+        if tag:
+            clauses.append("EXISTS (SELECT 1 FROM task_tags tg WHERE tg.task_id = tasks.id AND tg.tag = ?)")
+            params.append(tag)
+        if not clauses:
+            raise ValueError("at least one filter (--group or --tag) is required")
+        return " AND ".join(clauses), params
+
+    def resolve_task_ids_by_filter(
+        self,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        states: tuple[str, ...] | None = None,
+    ) -> list[str]:
+        """Return task IDs matching *group* and/or *tag* (optionally filtered by *states*)."""
+        where_sql, params = self._filter_where(group=group, tag=tag, states=states)
+        rows = self._conn.execute(
+            f"SELECT id FROM tasks WHERE {where_sql} ORDER BY priority ASC, enqueue_time ASC, id ASC",
+            params,
+        ).fetchall()
+        return [r["id"] for r in rows]
 
     def dependency_status_sets(self, dep_ids: set[str]) -> tuple[set[str], set[str], set[str]]:
         """Return ``(done_ids, failed_ids, known_ids)`` for only the referenced *dep_ids*."""
@@ -666,8 +948,17 @@ class TaskStore:
                     failed_ids.add(tid)
         return done_ids, failed_ids, known_ids
 
-    def highest_ready_priority_tasks(self, exclude_ids: set[str] | frozenset[str] = frozenset()) -> list[dict]:
-        """Return FIFO-ordered ready queued tasks for the best ready priority bucket."""
+    def highest_ready_priority_tasks(
+        self,
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        exclude_groups: set[str] | frozenset[str] = frozenset(),
+    ) -> list[dict]:
+        """Return FIFO-ordered ready queued tasks for the best eligible priority bucket.
+
+        Skips tasks in *exclude_ids* (already reserved) and tasks belonging to
+        any group in *exclude_groups* (at its ``max_running`` concurrency cap)
+        so a capped high-priority group never starves lower-priority work.
+        """
         cur = self._conn.cursor()
         rows = cur.execute(
             """
@@ -688,6 +979,9 @@ class TaskStore:
         target_prio: int | None = None
         for r in rows:
             if r["id"] in exclude_ids:
+                continue
+            gid = r["group_id"]
+            if gid and gid in exclude_groups:
                 continue
             prio = int(r["priority"])
             if target_prio is None:
@@ -771,8 +1065,7 @@ class TaskStore:
                 ts=start_time,
             )
             updated = cur.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            deps_map = self._deps_for_tasks(cur, [task_id])
-            return _row_to_task(updated, deps_map.get(task_id))
+            return self._hydrate_rows(cur, [updated])[0]
 
     def finalize_task(
         self,
@@ -823,8 +1116,7 @@ class TaskStore:
                 detail["gpu_metrics"] = gpu_metrics
             self._log_event(cur, task_id, event_name, detail, ts=end_time)
             updated = cur.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            deps_map = self._deps_for_tasks(cur, [task_id])
-            return _row_to_task(updated, deps_map.get(task_id))
+            return self._hydrate_rows(cur, [updated])[0]
 
     def requeue_task(
         self,
@@ -886,8 +1178,7 @@ class TaskStore:
             )
             self._log_event(cur, task_id, event, detail or {}, ts=now)
             updated = cur.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            deps_map = self._deps_for_tasks(cur, [task_id])
-            return _row_to_task(updated, deps_map.get(task_id))
+            return self._hydrate_rows(cur, [updated])[0]
 
     def retry_failed_task(self, task_ref: str) -> tuple[str, dict]:
         """Move a failed task back to queue/ with fresh enqueue_time and reset retry budget."""
@@ -929,8 +1220,48 @@ class TaskStore:
             )
             self._log_event(cur, task_id, "retried", {}, ts=now)
             updated = cur.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            deps_map = self._deps_for_tasks(cur, [task_id])
-            return task_id, _row_to_task(updated, deps_map.get(task_id))
+            return task_id, self._hydrate_rows(cur, [updated])[0]
+
+    def retry_failed_by_filter(
+        self,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+    ) -> list[str]:
+        """Atomically retry all failed tasks matching *group* and/or *tag*."""
+        where_sql, params = self._filter_where(group=group, tag=tag, states=("failed",))
+        base = datetime.now(tz=timezone.utc)
+        now = base.isoformat()
+        with self.write_tx() as cur:
+            rows = cur.execute(
+                f"SELECT id FROM tasks WHERE {where_sql} ORDER BY priority ASC, enqueue_time ASC, id ASC",
+                params,
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            for seq, tid in enumerate(ids):
+                enq = (base + timedelta(microseconds=seq)).isoformat()
+                cur.execute(
+                    """
+                    UPDATE tasks
+                       SET state = 'queue',
+                           enqueue_time = ?,
+                           start_time = NULL,
+                           end_time = NULL,
+                           gpu_indices_json = '[]',
+                           pid = NULL,
+                           pid_starttime = NULL,
+                           returncode = NULL,
+                           failure_note = NULL,
+                           gpu_metrics_json = NULL,
+                           attempt = 0,
+                           last_failure = NULL,
+                           updated_at = ?
+                     WHERE id = ? AND state = 'failed'
+                    """,
+                    (enq, now, tid),
+                )
+                self._log_event(cur, tid, "retried", {"bulk": True}, ts=now)
+            return ids
 
     def set_priority(self, task_ref: str, priority: int) -> tuple[str, int, int]:
         """Update a queued task's priority without changing its FIFO enqueue_time."""
@@ -958,6 +1289,36 @@ class TaskStore:
             )
             self._log_event(cur, task_id, "priority_changed", {"old": old_prio, "new": new_prio}, ts=now)
             return task_id, old_prio, new_prio
+
+    def set_priority_by_filter(
+        self,
+        priority: int,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+    ) -> list[tuple[str, int, int]]:
+        """Atomically update priority for all queued tasks matching *group* and/or *tag*."""
+        where_sql, params = self._filter_where(group=group, tag=tag, states=("queue",))
+        now = iso_now()
+        new_prio = int(priority)
+        with self.write_tx() as cur:
+            rows = cur.execute(
+                f"SELECT id, priority FROM tasks WHERE {where_sql} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            updated: list[tuple[str, int, int]] = []
+            for r in rows:
+                tid = r["id"]
+                old_prio = int(r["priority"])
+                cur.execute(
+                    "UPDATE tasks SET priority = ?, updated_at = ? WHERE id = ? AND state = 'queue'",
+                    (new_prio, now, tid),
+                )
+                self._log_event(
+                    cur, tid, "priority_changed", {"old": old_prio, "new": new_prio, "bulk": True}, ts=now
+                )
+                updated.append((tid, old_prio, new_prio))
+            return updated
 
     def _cascade_fail_in_tx(
         self,
@@ -1060,6 +1421,75 @@ class TaskStore:
                 exclude_ids=exclude_cascade,
             )
             return task_id, cascaded
+
+    def delete_queued_by_filter(
+        self,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        exclude_cascade: set[str] = frozenset(),
+    ) -> tuple[list[str], list[tuple[str, str]]]:
+        """Atomically delete all queued tasks matching *group* and/or *tag*."""
+        where_sql, params = self._filter_where(group=group, tag=tag, states=("queue",))
+        with self.write_tx() as cur:
+            rows = cur.execute(
+                f"SELECT id FROM tasks WHERE {where_sql} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            deleted_ids = [r["id"] for r in rows]
+            if not deleted_ids:
+                return [], []
+            for start in range(0, len(deleted_ids), 900):
+                chunk = deleted_ids[start : start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                cur.execute(
+                    f"DELETE FROM tasks WHERE id IN ({placeholders}) AND state = 'queue'",
+                    chunk,
+                )
+            cascaded = self._cascade_fail_in_tx(
+                cur,
+                set(deleted_ids),
+                reason_prefix="dependency deleted",
+                exclude_ids=exclude_cascade,
+            )
+            return deleted_ids, cascaded
+
+    def kill_queued_by_filter(
+        self,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        note: str = "killed before start via gpu-scheduler kill",
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> list[str]:
+        """Atomically fail all queued tasks matching *group* and/or *tag* without returncode."""
+        where_sql, params = self._filter_where(group=group, tag=tag, states=("queue",))
+        now = iso_now()
+        with self.write_tx() as cur:
+            rows = cur.execute(
+                f"SELECT id FROM tasks WHERE {where_sql} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            killed: list[str] = []
+            for r in rows:
+                tid = r["id"]
+                if tid in exclude_ids:
+                    continue
+                cur.execute(
+                    """
+                    UPDATE tasks
+                       SET state = 'failed',
+                           end_time = ?,
+                           returncode = NULL,
+                           failure_note = ?,
+                           updated_at = ?
+                     WHERE id = ? AND state = 'queue'
+                    """,
+                    (now, note, now, tid),
+                )
+                self._log_event(cur, tid, "killed", {"note": note, "bulk": True}, ts=now)
+                killed.append(tid)
+            return killed
 
     def clear_queue(self) -> int:
         with self.write_tx() as cur:

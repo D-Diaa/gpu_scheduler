@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gpu-status - detailed view of the GPU scheduler state (SQLite v2).
+gpu-status - detailed view of the GPU scheduler state (v2.1).
 
 Shows dispatcher health, per-GPU state, pending queue, running tasks,
 and recent completions.
@@ -8,7 +8,8 @@ and recent completions.
 Usage
 -----
   gpu-status [--queue] [--done N] [--failed N] [--all]
-             [--state STATE] [--script SUBSTR] [--since DUR] [--json]
+             [--state STATE] [--script SUBSTR] [--since DUR]
+             [--group GROUP] [--tag TAG] [--json]
   gpu-status --watch [--queue] [--done N] [--failed N]
 
 Options
@@ -20,6 +21,8 @@ Options
   --state STATE    Filter to a single state: queue, running, done, or failed.
   --script SUBSTR  Filter tasks whose script path contains SUBSTR.
   --since DUR      Filter tasks from the last DUR (e.g. 1h, 24h, 7d).
+  --group GROUP    Filter tasks belonging to GROUP.
+  --tag TAG        Filter tasks having TAG.
   --json           Emit machine-readable JSON.
   --watch          Open a persistent interactive terminal display.
 
@@ -129,6 +132,8 @@ def _load_status_snapshot(
     script_filter: str | None = None,
     since_iso: str | None = None,
     state_filter: str | None = None,
+    group_filter: str | None = None,
+    tag_filter: str | None = None,
 ) -> dict:
     return _watch_load_status_snapshot(
         _TASK_CACHE,
@@ -139,6 +144,8 @@ def _load_status_snapshot(
         script_filter=script_filter,
         since_iso=since_iso,
         state_filter=state_filter,
+        group_filter=group_filter,
+        tag_filter=tag_filter,
     )
 
 
@@ -152,6 +159,15 @@ class _SnapshotWorker(_BaseSnapshotWorker):
         )
 
 
+def _meta_badge(task: dict) -> str:
+    parts = []
+    if task.get("group_id"):
+        parts.append(f"grp={task['group_id']}")
+    if task.get("tags"):
+        parts.append("#" + ",".join(task["tags"]))
+    return (" [" + " ".join(parts) + "]") if parts else ""
+
+
 def print_status(args) -> bool:
     """Print human-readable status. Returns True if dispatcher is running."""
     done_limit = None if args.all else (5 if args.done is None else args.done)
@@ -163,6 +179,8 @@ def print_status(args) -> bool:
         script_filter=args.script,
         since_iso=since_iso,
         state_filter=args.state,
+        group_filter=args.group,
+        tag_filter=args.tag,
     )
     running = snapshot["dispatcher"]["running"]
     pid = snapshot["dispatcher"]["pid"]
@@ -203,7 +221,8 @@ def print_status(args) -> bool:
                 tid = task["id"]
                 gpu_label = task_gpu_label(task)
                 slot_count = task_slot_usage(task, tpg)
-                print(f"    {colour(tid, CYAN)}  {gpu_label}  slots={slot_count}  {name}  ({age})")
+                meta = _meta_badge(task)
+                print(f"    {colour(tid, CYAN)}  {gpu_label}  slots={slot_count}{meta}  {name}  ({age})")
         else:
             print(colour("  ▶ No running tasks", GREY))
 
@@ -229,8 +248,9 @@ def print_status(args) -> bool:
                 if retry:
                     pstr += colour(f" [{retry}]", YELLOW)
                 gstr = ""
-                if task_gpu_count(task) != 1 or task.get("exclusive") is True:
+                if task_gpu_count(task) != 1 or task.get("exclusive") is True or task.get("vram_mb"):
                     gstr = f" [{task_gpu_label(task, pending=True)}]"
+                meta = _meta_badge(task)
                 dep_label = _queue_dep_label(task, done_ids, failed_ids, known_ids)
                 dstr = ""
                 if dep_label:
@@ -240,7 +260,7 @@ def print_status(args) -> bool:
                         dstr = colour(f" [{dep_label}]", YELLOW)
                     else:
                         dstr = colour(f" [{dep_label}]", GREEN)
-                print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{gstr}{dstr}  {name}  ({age})")
+                print(f"    {i + 1:>3}. {colour(task['id'], CYAN)}{pstr}{gstr}{meta}{dstr}  {name}  ({age})")
         else:
             print(colour("  ⏳ Queue empty", GREY))
 
@@ -253,7 +273,8 @@ def print_status(args) -> bool:
             for task in snapshot["done"]:
                 age = age_label(task.get("end_time", ""))
                 name = task_name(task)
-                print(f"    {colour(task['id'], GREY)}  {name}  ({age})")
+                meta = _meta_badge(task)
+                print(f"    {colour(task['id'], GREY)}{meta}  {name}  ({age})")
 
     # -- Recent failures -------------------------------------------------------
     if args.state in (None, "failed"):
@@ -266,7 +287,8 @@ def print_status(args) -> bool:
                 name = task_name(task)
                 rc = _returncode_label(task)
                 note = task.get("failure_note", "")
-                line = f"    {colour(task['id'], RED)}  rc={rc}  {name}  ({age})"
+                meta = _meta_badge(task)
+                line = f"    {colour(task['id'], RED)}  rc={rc}{meta}  {name}  ({age})"
                 if note:
                     line += f"  [{note}]"
                 print(line)
@@ -286,6 +308,8 @@ def print_json_status(args) -> bool:
         script_filter=args.script,
         since_iso=since_iso,
         state_filter=args.state,
+        group_filter=args.group,
+        tag_filter=args.tag,
     )
     out = {
         "dispatcher": snapshot["dispatcher"],
@@ -330,6 +354,10 @@ def main() -> None:
                         help="Filter tasks whose script path contains SUBSTR.")
     parser.add_argument("--since", default=None, metavar="DUR",
                         help="Filter tasks from the last DUR (e.g. 1h, 24h, 7d).")
+    parser.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                        help="Filter tasks belonging to GROUP_ID.")
+    parser.add_argument("--tag", default=None, metavar="TAG",
+                        help="Filter tasks having TAG.")
     parser.add_argument("--json", action="store_true",
                         help="Emit machine-readable JSON.")
     parser.add_argument("--watch", action="store_true",
@@ -338,8 +366,8 @@ def main() -> None:
 
     if args.watch and args.json:
         parser.error("--watch and --json are incompatible")
-    if args.watch and (args.state or args.script or args.since):
-        parser.error("--watch cannot be combined with --state/--script/--since")
+    if args.watch and (args.state or args.script or args.since or args.group or args.tag):
+        parser.error("--watch cannot be combined with --state/--script/--since/--group/--tag")
     if args.watch:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             parser.error("--watch requires an interactive terminal")

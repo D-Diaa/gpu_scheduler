@@ -9,6 +9,8 @@ tasks.
 Usage
 -----
   gpu-delete TASK_ID [TASK_ID ...]
+  gpu-delete --group GROUP_ID
+  gpu-delete --tag TAG
 
   TASK_ID may be the full ID or a unique prefix of one.
 
@@ -33,10 +35,12 @@ if str(_LIB) not in sys.path:
 
 from common import (
     GREEN,
+    GREY,
     RED,
     YELLOW,
     __version__,
     colour,
+    delete_queued_by_filter_direct,
     delete_queued_task_direct,
     dispatcher_action,
     is_dispatcher_running,
@@ -79,17 +83,56 @@ def delete_task(task_ref: str) -> bool:
     return True
 
 
+def delete_by_filter(*, group: str | None = None, tag: str | None = None) -> bool:
+    """Delete all queued tasks matching --group and/or --tag."""
+    if is_dispatcher_running():
+        result = dispatcher_action("delete_bulk", timeout=15.0, group=group, tag=tag)
+        if result is None:
+            print(colour("  dispatcher did not reply before timeout.", RED), file=sys.stderr)
+            return False
+        if not result.get("ok"):
+            print(colour(f"  {result.get('message', 'bulk delete failed')}", RED), file=sys.stderr)
+            return False
+        deleted = result.get("deleted") or []
+        cascaded = result.get("cascaded") or []
+    else:
+        try:
+            deleted, cascaded_pairs = delete_queued_by_filter_direct(group=group, tag=tag)
+        except ValueError as exc:
+            print(colour(f"  {exc}", RED), file=sys.stderr)
+            return False
+        cascaded = [tid for tid, _note in cascaded_pairs]
+
+    if not deleted:
+        print(colour("·", GREY), "No matching queued tasks to delete.")
+        return True
+    print(colour("✓", GREEN), f"Deleted {len(deleted)} queued task{'s' if len(deleted) != 1 else ''}.")
+    for dep_id in cascaded:
+        print(colour("✓", GREEN), f"Cascade-failed {dep_id} (dependency deleted).")
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="gpu-delete",
-        description="Delete one or more queued tasks.",
+        description="Delete one or more queued tasks (by task ID, --group, or --tag).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("task_ids", nargs="+", metavar="TASK_ID",
+    parser.add_argument("task_ids", nargs="*", metavar="TASK_ID",
                         help="Task ID(s) to delete. Prefix match supported.")
+    parser.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                        help="Delete all queued tasks in GROUP_ID.")
+    parser.add_argument("--tag", default=None, metavar="TAG",
+                        help="Delete all queued tasks with TAG.")
     args = parser.parse_args()
 
+    if not args.task_ids and not args.group and not args.tag:
+        parser.error("provide at least one TASK_ID, --group, or --tag")
+
     ok = True
+    if args.group or args.tag:
+        if not delete_by_filter(group=args.group, tag=args.tag):
+            ok = False
     for tid in args.task_ids:
         if not delete_task(tid):
             ok = False

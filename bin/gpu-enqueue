@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-gpu-enqueue — add a bash script to the GPU scheduler queue (SQLite v2).
+gpu-enqueue — add a bash script to the GPU scheduler queue (v2.1).
 
 Usage
 -----
-  gpu-enqueue SCRIPT [--workdir DIR] [--env KEY=VAL ...] [--priority N]
-              [--gpus N | --cpu] [--exclusive] [--timeout DUR] [--retries N] [--after ID]
-              [--array N|A-B] [--follow]
+  gpu-enqueue SCRIPT [--name NAME] [--workdir DIR] [--env KEY=VAL ...] [--priority N]
+              [--gpus N | --cpu] [--vram SIZE] [--exclusive] [--timeout DUR] [--retries N]
+              [--after ID] [--after-group G] [--group G] [--tag TAG ...]
+              [--max-running N] [--array N|A-B] [--follow]
 """
 
 import argparse
@@ -35,12 +36,17 @@ from common import (
     __version__,
     colour,
     die,
+    format_vram_mb,
     load_config,
+    make_group_id,
     make_task_id,
     open_store,
     parse_duration,
+    parse_tags,
+    parse_vram_mb,
     signal_dispatcher,
     validate_config,
+    validate_group_id,
 )
 
 
@@ -153,6 +159,8 @@ def main() -> None:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("script", help="Path to the bash script to run.")
+    parser.add_argument("--name", "-n", default=None, metavar="NAME",
+                        help="Human-friendly task display name (supports {i} with --array).")
     parser.add_argument("--workdir", "-d", default=None,
                         help="Working directory (default: current directory).")
     parser.add_argument("--env", "-e", action="append", default=[],
@@ -165,6 +173,8 @@ def main() -> None:
                           help="Number of GPUs required by this task. Default: 1.")
     resource.add_argument("--cpu", action="store_true",
                           help="Run without reserving a GPU or GPU scheduler slot.")
+    parser.add_argument("--vram", default=None, metavar="SIZE",
+                        help="Per-GPU VRAM requirement for bin-packing (e.g. 12G, 12.5GiB, 8192M).")
     parser.add_argument("--exclusive", action="store_true",
                         help="Reserve every scheduler slot on each requested GPU. "
                              "Useful for one-GPU tasks when tasks-per-GPU is > 1.")
@@ -182,13 +192,24 @@ def main() -> None:
                         help="Enqueue a job array: N tasks (indices 0..N-1) or an "
                              "inclusive index range A-B. Each task gets "
                              "GPU_SCHEDULER_ARRAY_INDEX / GPU_SCHEDULER_ARRAY_SIZE in its "
-                             "environment, and the literal token {i} in --env values is "
+                             "environment, and the literal token {i} in --env/--name values is "
                              "replaced by the task's index. Prints one task ID per line.")
+    parser.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                        help="Group identifier for bulk actions and concurrency caps. "
+                             "Auto-generated for --array if omitted.")
+    parser.add_argument("--tag", action="append", default=[], metavar="TAG",
+                        help="Attach one or more tags (repeatable; comma-separated allowed).")
+    parser.add_argument("--max-running", type=int, default=None, metavar="N",
+                        help="Max simultaneously running tasks in this group (requires --group or --array).")
     parser.add_argument("--after", "-a", action="append", default=[],
                         metavar="TASK_ID",
                         help="Task ID(s) this task depends on (repeatable; comma-separated "
                              "allowed). The task is not dispatched until all of them complete "
                              "successfully; if any fails, this task is cascade-failed.")
+    parser.add_argument("--after-group", action="append", default=[],
+                        metavar="GROUP_ID",
+                        help="Group ID(s) whose tasks must all complete successfully before "
+                             "this task runs (repeatable; comma-separated allowed).")
     args = parser.parse_args()
 
     gpu_count = 0 if args.cpu else (args.gpus if args.gpus is not None else 1)
@@ -197,6 +218,37 @@ def main() -> None:
         die("--gpus must be >= 1")
     if args.cpu and args.exclusive:
         die("--exclusive cannot be combined with --cpu")
+    if args.cpu and args.vram is not None:
+        die("--vram cannot be combined with --cpu")
+
+    vram_mb = None
+    if args.vram is not None:
+        try:
+            vram_mb = parse_vram_mb(args.vram)
+        except ValueError as exc:
+            die(str(exc))
+
+    try:
+        tags = parse_tags(args.tag)
+    except ValueError as exc:
+        die(str(exc))
+
+    group_id = None
+    auto_group = False
+    if args.group is not None:
+        try:
+            group_id = validate_group_id(args.group)
+        except ValueError as exc:
+            die(str(exc))
+    elif args.array is not None:
+        group_id = make_group_id("arr")
+        auto_group = True
+
+    if args.max_running is not None:
+        if args.max_running < 1:
+            die("--max-running must be >= 1")
+        if not group_id:
+            die("--max-running requires --group or --array")
 
     timeout_seconds = None
     if args.timeout is not None:
@@ -210,12 +262,23 @@ def main() -> None:
     cfg = None
     try:
         cfg = validate_config(load_config())
-        managed_gpu_count = len(cfg.get("gpu_indices", []))
+        managed_gpus = cfg.get("gpu_indices", [])
+        managed_gpu_count = len(managed_gpus)
         if not args.cpu and managed_gpu_count and gpu_count > managed_gpu_count:
             die(
                 f"--gpus {gpu_count} exceeds the managed GPU pool "
                 f"({managed_gpu_count})"
             )
+        if vram_mb is not None and managed_gpus:
+            cfg_vram = cfg.get("gpu_vram_mb") or {}
+            headroom_mb = int(round(float(cfg.get("vram_headroom_gb", 0.0)) * 1024.0))
+            if all(str(idx) in cfg_vram for idx in managed_gpus):
+                usable = [max(0, int(cfg_vram[str(idx)]) - headroom_mb) for idx in managed_gpus]
+                if sum(1 for u in usable if u >= vram_mb) < gpu_count:
+                    die(
+                        f"--vram {format_vram_mb(vram_mb)} (x{gpu_count}) exceeds usable VRAM "
+                        f"on managed GPUs (max usable {format_vram_mb(max(usable))})"
+                    )
     except (FileNotFoundError, ValueError):
         pass
 
@@ -257,6 +320,12 @@ def main() -> None:
                     die(f"--after dependency not found: {raw}")
                 except ValueError as exc:
                     die(str(exc))
+        for entry in args.after_group:
+            for raw_gid in [x.strip() for x in entry.split(",") if x.strip()]:
+                group_tids = store.resolve_task_ids_by_filter(group=raw_gid)
+                if not group_tids:
+                    die(f"--after-group group not found or has no tasks: {raw_gid}")
+                depends_on.extend(group_tids)
         depends_on = list(dict.fromkeys(depends_on))
         for dep in depends_on:
             if store.get_task_state(dep) == "failed":
@@ -280,7 +349,15 @@ def main() -> None:
                 env["GPU_SCHEDULER_ARRAY_INDEX"] = str(index)
                 env["GPU_SCHEDULER_ARRAY_SIZE"] = str(len(array_indices))
 
-            task = {
+            resolved_name = None
+            if args.name is not None and args.name.strip():
+                base_name = args.name.strip()
+                if index is not None:
+                    resolved_name = base_name.replace("{i}", str(index)) if "{i}" in base_name else f"{base_name}[{index}]"
+                else:
+                    resolved_name = base_name
+
+            task: dict = {
                 "id":           task_id,
                 "script":       str(script),
                 "workdir":      str(workdir),
@@ -289,6 +366,16 @@ def main() -> None:
                 "enqueue_time": (base_time + timedelta(microseconds=seq)).isoformat(),
                 "gpu_count":    gpu_count,
             }
+            if resolved_name:
+                task["name"] = resolved_name
+            if group_id:
+                task["group_id"] = group_id
+            if tags:
+                task["tags"] = tags
+            if vram_mb is not None:
+                task["vram_mb"] = vram_mb
+            if args.max_running is not None:
+                task["max_running"] = args.max_running
             if args.exclusive:
                 task["exclusive"] = True
             if index is not None:
@@ -308,6 +395,8 @@ def main() -> None:
 
     for tid in task_ids:
         print(tid, flush=True)
+    if auto_group and group_id:
+        _note(f"[group: {group_id}]", GREY)
 
     if not signal_dispatcher():
         print(colour("warning: dispatcher is not running – start it with: gpu-scheduler start", YELLOW),

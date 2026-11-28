@@ -30,7 +30,7 @@ State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`; overri
 |---|---|
 | `~/.gpu-scheduler/lib/` | Python modules: `common.py`, `dispatcher.py`, `ipc.py`, `migrate.py`, `nvidia.py`, `proc.py`, `scheduler.py`, `store.py`, `tasks.py`, `warmup.py`, `watch.py` |
 | `~/.gpu-scheduler/config.json` | GPU indices, warmup size, poll interval, telemetry/drain/DB settings |
-| `~/.gpu-scheduler/state.db` | SQLite (WAL) database: `tasks`, `task_deps`, `task_attempts`, `task_events` |
+| `~/.gpu-scheduler/state.db` | SQLite (WAL) database: `tasks`, `task_deps`, `task_tags`, `task_groups`, `task_attempts`, `task_events` |
 | `~/.gpu-scheduler/logs/` | Per-task stdout/stderr logs |
 | `~/.gpu-scheduler/exit-codes/` | Per-task exit-code sidecars used for restart recovery |
 | `~/.gpu-scheduler/dispatcher.sock` | Owner-only Unix domain socket for live CLI control actions |
@@ -51,37 +51,46 @@ State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`; overri
 
 ```json
 {
-  "gpu_indices":        [0, 1, 2],  // GPU indices owned by the scheduler
-  "warmup_enabled":     true,       // false = disable idle-GPU warmup matmul entirely
-  "warmup_gb":          0.0,        // Warmup target GB; 0 = auto (80% of free GPU VRAM)
-  "poll_interval":      1.0,        // seconds between dispatcher loop ticks
-  "tasks_per_gpu":      1,          // max concurrent tasks per GPU (slots per GPU)
-  "gpu_ready_free_frac": 0.90,      // required free VRAM before first task on an idle GPU
-  "gpu_ready_timeout":  30.0,       // max seconds to wait for warmup memory to release
-  "metrics_interval":   10.0,       // seconds between nvidia-smi telemetry samples; 0 disables
-  "multi_gpu_drain_sec": 600.0,     // blocked whole-GPU task waits this long before GPUs drain for it; 0 disables
-  "db_path":            null        // optional custom path for state.db (e.g. local SSD if $HOME is NFS)
+  "gpu_indices":         [0, 1, 2],  // GPU indices owned by the scheduler
+  "warmup_enabled":      true,       // false = disable idle-GPU warmup matmul entirely
+  "warmup_gb":           0.0,        // Warmup target GB; 0 = auto (80% of free GPU VRAM)
+  "poll_interval":       1.0,        // seconds between dispatcher loop ticks
+  "tasks_per_gpu":       1,          // max concurrent slot tasks per GPU
+  "gpu_ready_free_frac": 0.90,       // required free VRAM before first task on an idle GPU
+  "gpu_ready_timeout":   30.0,       // max seconds to wait for warmup memory to release
+  "metrics_interval":    10.0,       // seconds between nvidia-smi telemetry samples; 0 disables
+  "multi_gpu_drain_sec": 600.0,      // blocked exclusive/VRAM task waits this long before GPUs drain; 0 disables
+  "db_path":             null,       // optional custom path for state.db (e.g. local SSD if $HOME is NFS)
+  "gpu_vram_mb":         {},         // optional {"0": 40960, ...} per-GPU VRAM total override/cap (MiB)
+  "vram_headroom_gb":    0.0,        // reserved free VRAM headroom per GPU for --vram bin-packing (GiB)
+  "vram_placement":      "best-fit"  // VRAM bin-packing policy: 'best-fit' or 'spread'
 }
 ```
 
 ---
 
-## Task JSON schema
+## Task JSON / SQLite schema
 
-Every task (in queue/, running/, done/, failed/) is a JSON file named
-`<task_id>.json`.
+All task state is stored in `~/.gpu-scheduler/state.db` (`tasks`, `task_deps`,
+`task_tags`, `task_groups`, `task_attempts`, `task_events`) and surfaced via
+`gpu-status --json` and `gpu-scheduler inspect --json` in this canonical shape:
 
 ### Queued / enqueued fields
 ```json
 {
   "id":           "20240527_123456_abc123",
+  "name":         "sweep-4",
+  "group_id":     "sweep1",
+  "tags":         ["resnet", "v21"],
+  "max_running":  2,
   "script":       "/absolute/path/to/script.sh",
   "workdir":      "/absolute/working/directory",
   "env":          { "KEY": "val" },
   "priority":     0,
   "enqueue_time": "2024-05-27T12:34:56.789+00:00",
   "depends_on":   ["20240527_123000_parent"],
-  "gpu_count":    2,
+  "gpu_count":    1,
+  "vram_mb":      12288,
   "timeout":      3600.0,
   "max_retries":  3,
   "attempt":      1,
@@ -89,14 +98,15 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
 }
 ```
 
-`timeout` is seconds; omit or `null` for no limit. `max_retries` is the maximum
-number of automatic requeue attempts; `attempt` is incremented on each auto-retry
-(and reset on manual `gpu-scheduler retry`). `array_index` is present only on
-tasks enqueued via `gpu-enqueue --array` and is preserved across requeues; the
-index is also in the task's `env` as `GPU_SCHEDULER_ARRAY_INDEX` (with
-`GPU_SCHEDULER_ARRAY_SIZE`).
+`timeout` is seconds; omit or `null` for no limit. `vram_mb` is per-GPU VRAM in
+MiB (`--vram 12G` -> `12288`). `max_running` is the concurrency cap for the
+task's `group_id`. `max_retries` is the maximum number of automatic requeue
+attempts; `attempt` is incremented on each auto-retry (and reset on manual
+`gpu-scheduler retry`). `array_index` is present only on tasks enqueued via
+`gpu-enqueue --array` and is preserved across requeues; the index is also in
+the task's `env` as `GPU_SCHEDULER_ARRAY_INDEX` (with `GPU_SCHEDULER_ARRAY_SIZE`).
 
-### Additional fields added when task starts (running/)
+### Additional fields added when task starts (`running`)
 ```json
 {
   "start_time":    "2024-05-27T12:35:00.000+00:00",
@@ -108,18 +118,18 @@ index is also in the task's `env` as `GPU_SCHEDULER_ARRAY_INDEX` (with
 }
 ```
 
-### Additional fields added when task finishes (done/ or failed/)
+### Additional fields added when task finishes (`done` or `failed`)
 ```json
 {
   "end_time":     "2024-05-27T12:40:00.000+00:00",
   "returncode":   0,
   "failure_note": "optional: reason if script was never started",
-  "gpu_metrics":  { "samples": 12, "peak_mem_mib": 2048, "avg_util": 80.5 }
+  "gpu_metrics":  { "samples": 12, "peak_mem_mib": 2048, "mem_source": "process", "avg_util": 80.5 }
 }
 ```
 
-`gpu-scheduler kill <task_id>` and `gpu-scheduler nuke` intentionally move
-killed tasks to `failed/` without a `returncode` field.
+`gpu-scheduler kill <task_id>` (or `kill --group`/`--tag`) and `gpu-scheduler nuke`
+intentionally move killed tasks to `failed` without a `returncode` field.
 
 ---
 
