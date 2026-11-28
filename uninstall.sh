@@ -16,7 +16,7 @@ for arg in "$@"; do
     [[ "$arg" == "--purge" ]] && PURGE=1
 done
 
-SCHED_HOME="${HOME}/.gpu-scheduler"
+SCHED_HOME="${GPU_SCHEDULER_HOME:-${HOME}/.gpu-scheduler}"
 BIN_DIR="${HOME}/.local/bin"
 
 echo "==> Stopping dispatcher (if running)..."
@@ -30,6 +30,7 @@ done
 
 echo "==> Removing library from ${SCHED_HOME}/lib/..."
 rm -rf "${SCHED_HOME}/lib"
+rm -f "${SCHED_HOME}/dispatcher.sock"
 
 if [[ "${PURGE}" -eq 1 ]]; then
     echo "==> --purge: removing all of ${SCHED_HOME}/"

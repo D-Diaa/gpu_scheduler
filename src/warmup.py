@@ -30,8 +30,14 @@ Usage
 """
 
 import math
+import signal
 import sys
 import time
+
+
+def _handle_sigterm(_signum, _frame) -> None:
+    """Exit cleanly on SIGTERM so CUDA resources are released promptly."""
+    raise SystemExit(0)
 
 
 def _sleep_forever() -> None:
@@ -52,6 +58,8 @@ def _try_alloc(d: int, device) -> tuple | None:
 
 
 def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     # ── Parse optional override argument ─────────────────────────────────────
     override_gb: float = 0.0
     if len(sys.argv) > 1:
@@ -116,7 +124,7 @@ def main() -> None:
     print(f"[warmup] Running (d={d}, {gb_used:.1f} GB allocated). SIGTERM to stop.", flush=True)
 
     # ── Warm-up loop ──────────────────────────────────────────────────────────
-    # Never exit except via SIGTERM (which Python converts to SystemExit).
+    # Never exit except via SIGTERM (handled by _handle_sigterm → SystemExit).
     # Duty cycle: 75 % compute, 25 % idle.
     # After each matmul (duration T), sleep T/3 so compute/(compute+idle) = 75 %.
     # On OOM during the matmul, shrink matrices by 10 % and keep going.

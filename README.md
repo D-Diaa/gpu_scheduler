@@ -44,9 +44,9 @@ dependencies, and safe recovery across dispatcher restarts.
 
 ## Requirements
 
-- Linux or another Unix-like system with Bash and Python 3.10+.
+- Linux (recommended — `/proc` is used for process-tree termination, zombie detection, and PID-reuse verification) or another Unix-like system with Bash and Python 3.10+.
 - NVIDIA GPUs if you want real GPU scheduling.
-- `nvidia-smi` for the optional free-VRAM readiness check.
+- `nvidia-smi` for the optional free-VRAM readiness check and GPU telemetry.
 - PyTorch with CUDA support for warmup. If PyTorch or CUDA is unavailable, the
   warmup worker parks itself and task dispatch still works.
 
@@ -65,9 +65,12 @@ bash install.sh
 
 The installer copies:
 
-- Python library files to `~/.gpu-scheduler/lib/`
+- Python library files (`src/*.py`) to `~/.gpu-scheduler/lib/`
 - CLI scripts to `~/.local/bin/`
 - scheduler state directories to `~/.gpu-scheduler/`
+
+You can also install via `pip` (`pip install .` or `pip install -e .`), and
+override the state directory location with `GPU_SCHEDULER_HOME=/custom/path`.
 
 Make sure `~/.local/bin` is on your `PATH`:
 
@@ -143,7 +146,8 @@ gpu-scheduler init --gpus 0,1 --warmup-gb 10 --poll 0.5
 gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 gpu-scheduler init --gpus 0,1 --no-warmup
-gpu-scheduler init --gpus 0,1 --drain-after 5m     # whole-GPU anti-starvation ('off' disables)
+gpu-scheduler init --gpus 0,1 --metrics-interval 10 # GPU telemetry sampling (0 disables)
+gpu-scheduler init --gpus 0,1 --drain-after 5m      # whole-GPU anti-starvation ('off' disables)
 
 gpu-scheduler start
 gpu-scheduler start --foreground
@@ -167,6 +171,9 @@ gpu-scheduler kill <queued_or_running_task_id>
 gpu-scheduler priority <queued_task_id> -5
 gpu-scheduler kill-gpu 2
 gpu-scheduler add-gpu 3
+gpu-scheduler stats                   # usage stats over the last 7 days
+gpu-scheduler stats --days 30 --json  # machine-readable usage stats
+gpu-scheduler wait <id1> <id2> --timeout 2h  # block until tasks finish
 gpu-scheduler gc                      # prune done/failed history older than 30 days
 gpu-scheduler gc --days 7 --dry-run   # preview what a 7-day prune would remove
 gpu-scheduler nuke
@@ -174,8 +181,9 @@ gpu-scheduler nuke --yes
 ```
 
 `retry` moves a task from `failed/` back to `queue/` with the same script,
-workdir, environment, priority, and dependencies. Runtime fields such as PID,
-GPU, return code, and failure note are cleared, and `enqueue_time` is refreshed.
+workdir, environment, priority, `array_index`, and dependencies. Runtime fields
+such as PID, GPU, return code, retry attempt count, and failure notes are
+cleared, and `enqueue_time` is refreshed.
 
 `defer` and `preempt` are aliases. They kill a running task and put the same
 task ID back in `queue/` with its run parameters preserved and a fresh
@@ -196,14 +204,22 @@ and dependencies preserved.
 unaffected. `resume` restarts dispatch. Both commands are also available as the
 `P` key in `gpu-status --watch`.
 
+`stats` summarizes `done/` and `failed/` history over the last `--days` days
+(default 7), reporting success rate, GPU-hours, queue-wait/runtime
+distributions, GPU-time weighted utilization, and per-GPU/per-day/per-script
+breakdowns.
+
+`wait` blocks until all specified tasks finish. It exits `0` only if every task
+succeeded, `1` if any failed or disappeared, and `124` if `--timeout` expires.
+
 `gc` prunes `done/` and `failed/` records older than `--days` (default 30),
 along with their task logs and exit-code sidecars, orphaned logs whose task
 record is gone, and stale temp files from crashed writers. Records that are
-still dependency targets of queued tasks are never pruned (removing them would
-cascade-fail the dependents). `--dry-run` reports without deleting.
+still dependency targets of queued or running tasks are never pruned.
+`--dry-run` reports without deleting.
 
-`nuke` is the emergency path: stop the dispatcher, kill running tasks, move them
-to `failed/`, and clear the pending queue.
+`nuke` is the emergency path: stop the dispatcher, kill running tasks and
+warmups, move killed tasks to `failed/`, and clear the pending queue.
 
 ### `gpu-enqueue`
 
@@ -222,6 +238,7 @@ gpu-enqueue ./eval.sh --after <task_id>
 gpu-enqueue ./long_train.sh --timeout 2h
 gpu-enqueue ./flaky.sh --retries 3
 gpu-enqueue ./long_train.sh --timeout 1h30m --retries 2
+gpu-enqueue ./train.sh --follow
 gpu-enqueue ./sweep.sh --array 8 --env CONFIG=configs/run_{i}.yaml
 gpu-enqueue ./sweep.sh --array 2-5      # indices 2,3,4,5
 ```
@@ -234,8 +251,13 @@ single-GPU task the same whole-GPU guarantee; it reserves every slot on its GPU
 when `tasks_per_gpu` is greater than one. If an earlier task at the same priority
 cannot fit yet, later same-priority tasks may backfill; lower priority tasks do
 not jump it. Once a blocked whole-GPU task has waited `multi_gpu_drain_sec`
-(default 10 minutes), the GPUs it needs stop accepting backfill and drain to
-idle so the task can launch.
+(default 10 minutes), the GPUs it needs are pinned, stop accepting backfill, and
+drain to idle so the task can launch.
+
+`--follow` (`-f`) stays attached after enqueueing, streaming the task's log to
+stdout until it finishes and exiting with the task's return code (status lines go
+to stderr; Ctrl-C detaches with exit code 130 while leaving the task running).
+Not compatible with `--array`.
 
 `--array N` enqueues a job array: `N` independent tasks with indices `0..N-1`
 (or `--array A-B` for an inclusive range). Each task carries the same script,
@@ -251,12 +273,13 @@ defer/kill actions, and task logs. They run with `CUDA_VISIBLE_DEVICES`,
 and `GPU_SCHEDULER_GPU_COUNT=0`.
 
 `--timeout DUR` kills the task if it runs longer than `DUR`. Duration formats:
-`90` (seconds), `90s`, `15m`, `2h`, `1h30m`. On timeout the task is marked
-failed, and if `--retries` is set the attempt count is still decremented.
+`90` (seconds), `90s`, `15m`, `2h`, `1h30m`, `1h 30m`. On timeout the task is
+marked failed, and if `--retries` is set the attempt count is still incremented.
 
 `--retries N` automatically requeues the task (up to `N` times) if it exits
 nonzero or is killed by a timeout. Each retry preserves the script, workdir,
-environment, and timeout; the `attempt` field tracks how many retries have
+environment, `array_index`, and timeout, appending new output to the task log
+with an attempt banner; the `attempt` field tracks how many retries have
 occurred.
 
 `--after` accepts full IDs or unique prefixes. Dependencies are stored as full
@@ -349,6 +372,7 @@ The config lives at `~/.gpu-scheduler/config.json`:
   "tasks_per_gpu": 1,
   "gpu_ready_free_frac": 0.9,
   "gpu_ready_timeout": 30.0,
+  "metrics_interval": 10.0,
   "multi_gpu_drain_sec": 600.0
 }
 ```
@@ -364,6 +388,7 @@ Fields:
 | `tasks_per_gpu` | Number of concurrent task slots per GPU |
 | `gpu_ready_free_frac` | Required free VRAM fraction before first task on an idle GPU; `0` disables |
 | `gpu_ready_timeout` | Max seconds to wait for free VRAM before deferring dispatch |
+| `metrics_interval` | Seconds between `nvidia-smi` telemetry samples recorded into `done/`/`failed/`; `0` disables |
 | `multi_gpu_drain_sec` | Seconds a blocked whole-GPU task waits before GPUs are drained for it; `0` disables anti-starvation draining |
 
 `gpu-scheduler add-gpu`, `gpu-scheduler kill-gpu`, and `SIGHUP` reload the live
@@ -373,7 +398,8 @@ GPU.
 
 ## State Layout
 
-All runtime state is stored under `~/.gpu-scheduler/`:
+All runtime state is stored under `~/.gpu-scheduler/` (or `$GPU_SCHEDULER_HOME`
+when set):
 
 ```text
 ~/.gpu-scheduler/
@@ -381,6 +407,7 @@ All runtime state is stored under `~/.gpu-scheduler/`:
 ├── dispatcher.log
 ├── dispatcher.pid
 ├── dispatcher.lock
+├── dispatcher.sock
 ├── queue/
 ├── running/
 ├── done/
@@ -400,8 +427,8 @@ Task state files are JSON documents named `<task_id>.json`.
 - `failed/`: tasks that exited nonzero or were failed by scheduler policy
 - `logs/`: per-task stdout/stderr logs
 - `exit-codes/`: restart-recovery sidecars written by task launch wrappers
-- `requests/`: pending live-dispatcher task-action requests
-- `request-results/`: short-lived results for those requests
+- `dispatcher.sock`: owner-only Unix domain socket for live CLI control actions
+- `requests/` & `request-results/`: file-based IPC fallback for live task actions
 
 ## Warmup Behavior
 
@@ -418,35 +445,33 @@ GPU that already has running tasks.
 
 ## Failure and Recovery Model
 
-The dispatcher uses a lock file so only one dispatcher can schedule at a time.
-Task state transitions are file-based and atomic enough for local filesystem
-operation:
+The dispatcher uses a lock file so only one dispatcher can schedule at a time,
+and rotates `dispatcher.log` automatically (10 MiB × 5 backups). Task state
+transitions are atomic on local filesystems:
 
-1. Queued task JSON is claimed into `running/`.
+1. Queued task JSON is claimed into `running/` with its PID and `/proc` start time.
 2. The task process is started with an exit-code sidecar path.
 3. On completion, the task moves to `done/` or `failed/`.
 
 If the dispatcher exits while tasks are running, task processes continue. On
-restart, the dispatcher reads `running/`, reattaches live PIDs, and waits for
-them before scheduling more work on those GPUs. If a recorded process is gone,
-the dispatcher uses the exit-code sidecar when available; otherwise it marks the
-task failed because the true exit code cannot be recovered.
+restart, the dispatcher reads `running/`, verifies live PIDs (including process
+start time to guard against PID reuse), and waits for them before scheduling
+more work on those GPUs. If a recorded process is gone, the dispatcher uses the
+exit-code sidecar when available; otherwise it marks the task failed because the
+true exit code cannot be recovered.
 
 ## Development
 
 Run syntax checks:
 
 ```bash
-python -m py_compile \
-  src/common.py src/dispatcher.py src/warmup.py \
-  bin/gpu-scheduler bin/gpu-enqueue bin/gpu-delete bin/gpu-status \
-  tests/test_scheduler_integration.py
+python -m py_compile src/*.py bin/gpu-* tests/*.py
 ```
 
 Run the integration tests:
 
 ```bash
-python -m unittest discover tests
+python -m unittest discover -s tests -v
 ```
 
 The tests run against a temporary `HOME`, fake scheduler state, and fake

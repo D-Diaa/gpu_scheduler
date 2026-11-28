@@ -39,37 +39,6 @@ Arguments
 Output
 ------
 Prints the task ID on stdout.  The dispatcher dequeues it automatically.
-
-Examples
---------
-  # Enqueue a training script in the current directory
-  gpu-enqueue train.sh
-
-  # Enqueue with an explicit working directory
-  gpu-enqueue /abs/path/to/train.sh --workdir /data/experiments/run1
-
-  # High priority (runs before other tasks at priority 0)
-  gpu-enqueue urgent.sh --priority -1
-
-  # Request two GPUs for one task
-  gpu-enqueue train_ddp.sh --gpus 2
-
-  # Give a single-GPU task the GPU to itself
-  gpu-enqueue memory_hungry_train.sh --exclusive
-
-  # Run a CPU-only task through the same scheduler queue
-  gpu-enqueue preprocess.sh --cpu
-
-  # Pass extra environment variables
-  gpu-enqueue eval.sh --env MODEL_PATH=/checkpoints/best.pt --env BATCH_SIZE=64
-
-Environment variables set by the dispatcher (available inside the script)
-------------------------------------------------------------------------
-  CUDA_VISIBLE_DEVICES      – assigned physical GPU index/indices, or empty for --cpu
-  GPU_SCHEDULER_TASK_ID     – task ID
-  GPU_SCHEDULER_GPU_INDEX   – first physical GPU index (legacy alias), or empty for --cpu
-  GPU_SCHEDULER_GPU_INDICES – comma-separated physical GPU indices
-  GPU_SCHEDULER_GPU_COUNT   – number of assigned GPUs
 """
 
 import argparse
@@ -80,15 +49,38 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ── Bootstrap ─────────────────────────────────────────────────────────────────
-_LIB = Path.home() / ".gpu-scheduler" / "lib"
-sys.path.insert(0, str(_LIB))
+_SCHED_HOME = Path(os.environ.get("GPU_SCHEDULER_HOME", "").strip() or (Path.home() / ".gpu-scheduler")).expanduser()
+_INSTALLED_LIB = _SCHED_HOME / "lib"
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+_LIB = _INSTALLED_LIB if (_INSTALLED_LIB / "common.py").exists() else _REPO_SRC
+if str(_LIB) not in sys.path:
+    sys.path.insert(0, str(_LIB))
 
 from common import (
-    QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR, LOGS_DIR, SCHEDULER_HOME,
-    make_task_id, write_task, read_task, resolve_task_id_prefix,
-    load_config, validate_config,
-    parse_duration, signal_dispatcher,
-    colour, YELLOW, BOLD, GREEN, RED, CYAN, GREY, die,
+    BOLD,
+    CYAN,
+    DONE_DIR,
+    FAILED_DIR,
+    GREEN,
+    GREY,
+    LOGS_DIR,
+    QUEUE_DIR,
+    RED,
+    RUNNING_DIR,
+    YELLOW,
+    __version__,
+    colour,
+    die,
+    load_config,
+    make_task_id,
+    parse_duration,
+    probe_task_state,
+    read_task,
+    resolve_task_id_prefix,
+    signal_dispatcher,
+    task_ids_in_all_state_dirs,
+    validate_config,
+    write_task,
 )
 
 
@@ -108,8 +100,13 @@ def follow_task(task_id: str) -> int:
 
     def emit_new_log() -> None:
         nonlocal offset
-        if not log_path.exists():
+        try:
+            size = log_path.stat().st_size
+        except OSError:
             return
+        if size < offset:
+            # Log was truncated (e.g. manual retry); resume from start.
+            offset = 0
         try:
             with open(log_path, "rb") as fh:
                 fh.seek(offset)
@@ -123,18 +120,11 @@ def follow_task(task_id: str) -> int:
 
     try:
         while True:
-            if (DONE_DIR / f"{task_id}.json").exists() \
-                    or (FAILED_DIR / f"{task_id}.json").exists():
-                state = "finished"
-            elif (RUNNING_DIR / f"{task_id}.json").exists():
-                state = "running"
-            elif (QUEUE_DIR / f"{task_id}.json").exists():
-                state = "queued"
-            else:
-                state = "gone"
+            raw_state = probe_task_state(task_id)
+            state = "finished" if raw_state in {"done", "failed"} else raw_state
 
             if state != last_state:
-                if state == "queued":
+                if state == "queue":
                     _note(f"[{task_id}] waiting in queue …", GREY)
                 elif state == "running":
                     task = read_task(RUNNING_DIR / f"{task_id}.json") or {}
@@ -203,6 +193,7 @@ def main() -> None:
         prog="gpu-enqueue",
         description="Enqueue a bash script for GPU execution.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("script", help="Path to the bash script to run.")
     parser.add_argument("--workdir", "-d", default=None,
                         help="Working directory (default: current directory).")
@@ -265,9 +256,7 @@ def main() -> None:
                 f"--gpus {gpu_count} exceeds the managed GPU pool "
                 f"({managed_gpu_count})"
             )
-    except FileNotFoundError:
-        pass
-    except ValueError:
+    except (FileNotFoundError, ValueError):
         pass
 
     # Resolve script path
@@ -289,9 +278,11 @@ def main() -> None:
             die(f"--env must be KEY=VAL, got: {entry!r}")
         k, _, v = entry.partition("=")
         k = k.strip()
+        if not k or "\x00" in k or "\x00" in v:
+            die(f"--env has invalid variable name or value: {entry!r}")
         if k == "CUDA_VISIBLE_DEVICES" or k.startswith("GPU_SCHEDULER_"):
             die(f"{k} is managed by gpu-scheduler and cannot be set with --env")
-        env_dict[k.strip()] = v
+        env_dict[k] = v
 
     # Ensure queue directory exists (works even if dispatcher isn't running)
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
@@ -302,7 +293,7 @@ def main() -> None:
         for raw in [x.strip() for x in entry.split(",") if x.strip()]:
             try:
                 depends_on.append(resolve_task_id_prefix(raw))
-            except LookupError as exc:
+            except LookupError:
                 die(f"--after dependency not found: {raw}")
             except ValueError as exc:
                 die(str(exc))
@@ -324,10 +315,10 @@ def main() -> None:
     # aligned with array index.
     base_time = datetime.now(tz=timezone.utc)
     task_ids: list[str] = []
-    seen_ids: set[str] = set()
+    seen_ids: set[str] = task_ids_in_all_state_dirs()
     for seq, index in enumerate(array_indices):
         task_id = make_task_id()
-        while task_id in seen_ids or (QUEUE_DIR / f"{task_id}.json").exists():
+        while task_id in seen_ids:
             task_id = make_task_id()
         seen_ids.add(task_id)
 
