@@ -91,6 +91,8 @@ def load_status_snapshot(
     script_filter: str | None = None,
     since_iso: str | None = None,
     state_filter: str | None = None,
+    group_filter: str | None = None,
+    tag_filter: str | None = None,
 ) -> dict:
     """Collect scheduler state from SQLite in a shape shared by human, JSON, and watch views."""
     pid = read_dispatcher_pid()
@@ -106,28 +108,34 @@ def load_status_snapshot(
         cfg = {"error": str(exc)}
         config_error = f"invalid config: {exc}"
 
+    filter_kw = dict(
+        script=script_filter,
+        since=since_iso,
+        group=group_filter,
+        tag=tag_filter,
+    )
     with _COMMON_REF.open_store(cfg=cfg if cfg and "error" not in cfg else None) as store:
         counts = store.count_by_state()
         rtasks = (
             sorted(
-                store.list_tasks("running", script=script_filter, since=since_iso),
+                store.list_tasks("running", **filter_kw),
                 key=running_sort_key,
             )
             if state_filter in (None, "running")
             else []
         )
         qtasks = (
-            store.list_tasks("queue", script=script_filter, since=since_iso)
+            store.list_tasks("queue", **filter_kw)
             if state_filter in (None, "queue")
             else []
         )
         dtasks = (
-            store.list_tasks("done", limit=done_limit, script=script_filter, since=since_iso)
+            store.list_tasks("done", limit=done_limit, **filter_kw)
             if state_filter in (None, "done")
             else []
         )
         ftasks = (
-            store.list_tasks("failed", limit=failed_limit, script=script_filter, since=since_iso)
+            store.list_tasks("failed", limit=failed_limit, **filter_kw)
             if state_filter in (None, "failed")
             else []
         )
@@ -144,7 +152,7 @@ def load_status_snapshot(
     tpg = cfg.get("tasks_per_gpu", 1)
     # Slot usage always reflects all actually running tasks even when filtered.
     all_running = rtasks
-    if state_filter not in (None, "running") or script_filter or since_iso:
+    if state_filter not in (None, "running") or script_filter or since_iso or group_filter or tag_filter:
         with _COMMON_REF.open_store(cfg=cfg if cfg and "error" not in cfg else None) as store:
             all_running = store.list_tasks("running")
     used = used_slots(all_running, tpg)
@@ -308,9 +316,22 @@ def log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
         f"Scheduler env: {format_env_pairs(scheduler_env)}",
         f"Task env: {format_env_pairs(extra_env)}",
     ]
+    meta_parts = []
+    if task.get("name"):
+        meta_parts.append(f"name={task['name']}")
+    if task.get("group_id"):
+        lim = task.get("max_running")
+        meta_parts.append(f"group={task['group_id']}" + (f" (max_running={lim})" if lim else ""))
+    if task.get("tags"):
+        meta_parts.append("tags=" + ",".join(task["tags"]))
+    if meta_parts:
+        lines.append("Metadata: " + "  ".join(meta_parts))
     extras = []
     if task.get("exclusive") is True:
         extras.append("exclusive")
+    vram_mb = _COMMON_REF.task_vram_mb(task)
+    if vram_mb is not None:
+        extras.append(f"vram {_COMMON_REF.format_vram_mb(vram_mb)}")
     timeout_text = task_timeout_label(task)
     if timeout_text:
         extras.append(timeout_text)

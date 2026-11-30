@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-gpu-scheduler — manage the GPU scheduler daemon (SQLite v2).
+gpu-scheduler — manage the GPU scheduler daemon (v2.1).
 
 Commands
 --------
-  init   --gpus 0,1,2  [--warmup-gb N] [--poll N] [--metrics-interval N] [--db-path PATH]
+  init   --gpus 0,1,2  [--warmup-gb N] [--poll N] [--metrics-interval N]
+         [--vram-headroom GB] [--vram-placement best-fit|spread] [--db-path PATH]
       Create ~/.gpu-scheduler/ and write config.json.
 
   start  [--foreground]
@@ -19,6 +20,12 @@ Commands
   inspect  TASK_ID [--json]
       Show full task metadata, per-attempt execution history, and lifecycle events.
 
+  groups  [--json]
+      List task groups with state counts, max_running caps, and tags.
+
+  group-limit  GROUP_ID N|off
+      Set or clear a group's max_running concurrency cap live.
+
   migrate  [--dry-run]
       Import legacy v1 JSON state directories into SQLite state.db.
 
@@ -32,7 +39,7 @@ Commands
       Delete all pending tasks from the queue.
 
   retry / defer / preempt / kill / priority
-      Task lifecycle actions.
+      Task lifecycle actions (single TASK_ID or bulk --group / --tag).
 
   kill-gpu / add-gpu
       Manage the live GPU pool.
@@ -43,7 +50,7 @@ Commands
   gc  [--days N] [--dry-run]
       Prune done/failed records older than N days plus their logs and orphans.
 
-  wait  TASK_ID [TASK_ID ...] [--timeout DUR]
+  wait  [TASK_ID ...] [--group G] [--tag T] [--timeout DUR]
       Block until the given tasks finish.
 
   nuke  [--yes]
@@ -95,9 +102,11 @@ from common import (
     dispatcher_action,
     ensure_state_dirs,
     format_duration,
+    format_vram_mb,
     get_db_path,
     is_dispatcher_running,
     is_paused,
+    kill_by_filter_direct,
     kill_process_tree,
     kill_task_direct,
     load_config,
@@ -106,15 +115,19 @@ from common import (
     parse_duration,
     parse_iso,
     pid_matches_cmdline,
+    preempt_by_filter_direct,
     preempt_running_task_direct,
     read_dispatcher_pid,
+    retry_failed_by_filter_direct,
     retry_failed_task,
     save_config,
     set_paused,
+    set_priority_by_filter_direct,
     set_queued_task_priority,
     signal_dispatcher,
     task_gpu_indices,
     task_gpu_label,
+    task_vram_mb,
     validate_config,
     warmup_summary,
 )
@@ -154,6 +167,10 @@ def cmd_init(args) -> None:
         cfg["metrics_interval"] = float(args.metrics_interval)
     if args.db_path is not None:
         cfg["db_path"] = args.db_path
+    if args.vram_headroom is not None:
+        cfg["vram_headroom_gb"] = float(args.vram_headroom)
+    if args.vram_placement is not None:
+        cfg["vram_placement"] = args.vram_placement
     if args.drain_after is not None:
         try:
             cfg["multi_gpu_drain_sec"] = (
@@ -175,11 +192,12 @@ def cmd_init(args) -> None:
     print(f"  warmup:           {warmup_summary(cfg)}")
     print(f"  poll_interval:    {cfg['poll_interval']}s")
     print(f"  tasks_per_gpu:    {cfg['tasks_per_gpu']}")
+    print(f"  vram_placement:   {cfg['vram_placement']} (headroom={cfg['vram_headroom_gb']:g} GiB)")
     print(f"  ready_free:       {cfg['gpu_ready_free_frac']:.2f}")
     print(f"  ready_timeout:    {cfg['gpu_ready_timeout']}s")
     print(f"  metrics_interval: {cfg['metrics_interval']}s")
     drain = cfg.get("multi_gpu_drain_sec", 0)
-    print(f"  drain_after:      {format_duration(drain) if drain else 'off'} (whole-GPU anti-starvation)")
+    print(f"  drain_after:      {format_duration(drain) if drain else 'off'} (exclusive/VRAM anti-starvation)")
     print()
     if is_dispatcher_running():
         signal_dispatcher()
@@ -400,9 +418,17 @@ def cmd_inspect(args) -> None:
 
     state_col = {"running": GREEN, "queue": YELLOW, "done": CYAN, "failed": RED}.get(state, GREY)
     print(colour(f"Task {task['id']}", BOLD), f" [{colour(state, state_col, BOLD)}]")
+    if task.get("name"):
+        print(f"  Name        : {task['name']}")
     print(f"  Script      : {task.get('script', '?')}")
     print(f"  Workdir     : {task.get('workdir', '?')}")
     print(f"  Resources   : {task_gpu_label(task, pending=(state == 'queue'))}  priority={task.get('priority', 0)}")
+    if task.get("group_id"):
+        lim = task.get("max_running")
+        lim_s = f"  (max_running={lim})" if lim else ""
+        print(f"  Group       : {task['group_id']}{lim_s}")
+    if task.get("tags"):
+        print(f"  Tags        : {', '.join(task['tags'])}")
     print(f"  Enqueued    : {task.get('enqueue_time', '-')}")
     if task.get("start_time"):
         print(f"  Started     : {task['start_time']}")
@@ -437,7 +463,8 @@ def cmd_inspect(args) -> None:
             extras = []
             metrics = a.get("gpu_metrics") or {}
             if "peak_mem_mib" in metrics:
-                extras.append(f"peak {metrics['peak_mem_mib'] / 1024:.1f} GiB")
+                src = " proc" if metrics.get("mem_source") == "process" else ""
+                extras.append(f"peak {metrics['peak_mem_mib'] / 1024:.1f} GiB{src}")
             if "avg_util" in metrics:
                 extras.append(f"util {metrics['avg_util']:.0f}%")
             if a.get("failure_note"):
@@ -627,6 +654,27 @@ def _die_task_action(exc: Exception) -> None:
 
 
 def cmd_retry(args) -> None:
+    if args.group or args.tag:
+        if args.task_id:
+            die("Provide either TASK_ID or --group/--tag, not both.")
+        if is_dispatcher_running():
+            result = dispatcher_action("retry_bulk", timeout=15.0, group=args.group, tag=args.tag)
+            if result is None:
+                die("Timed out waiting for dispatcher to process bulk retry request.")
+            if not result.get("ok"):
+                die(result.get("message", "bulk retry request failed"))
+            print(colour("✓", GREEN), result.get("message", "retried tasks"))
+            return
+        ids = retry_failed_by_filter_direct(group=args.group, tag=args.tag)
+        if not ids:
+            print(colour("·", GREY), "No matching failed tasks to retry.")
+            return
+        print(colour("✓", GREEN), f"Retried {len(ids)} failed task{'s' if len(ids) != 1 else ''}.")
+        return
+
+    if not args.task_id:
+        die("Provide a TASK_ID or --group/--tag.")
+
     if is_dispatcher_running():
         result = dispatcher_action("retry_task", timeout=10.0, task_ref=args.task_id)
         if result is None:
@@ -647,6 +695,27 @@ def cmd_retry(args) -> None:
 
 
 def cmd_defer(args) -> None:
+    if args.group or args.tag:
+        if args.task_id:
+            die("Provide either TASK_ID or --group/--tag, not both.")
+        if is_dispatcher_running():
+            result = dispatcher_action("preempt_bulk", timeout=20.0, group=args.group, tag=args.tag)
+            if result is None:
+                die("Timed out waiting for dispatcher to process bulk defer request.")
+            if not result.get("ok"):
+                die(result.get("message", "bulk defer request failed"))
+            print(colour("✓", GREEN), result.get("message", "tasks deferred"))
+            return
+        deferred = preempt_by_filter_direct(group=args.group, tag=args.tag, fresh_enqueue_time=True)
+        if not deferred:
+            print(colour("·", GREY), "No matching running tasks to defer.")
+            return
+        print(colour("✓", GREEN), f"Deferred {len(deferred)} running task{'s' if len(deferred) != 1 else ''} back to the queue.")
+        return
+
+    if not args.task_id:
+        die("Provide a TASK_ID or --group/--tag.")
+
     if is_dispatcher_running():
         result = dispatcher_action("preempt", timeout=15.0, task_ref=args.task_id)
         if result is None:
@@ -664,6 +733,30 @@ def cmd_defer(args) -> None:
 
 
 def cmd_kill_task(args) -> None:
+    if args.group or args.tag:
+        if args.task_id:
+            die("Provide either TASK_ID or --group/--tag, not both.")
+        if is_dispatcher_running():
+            result = dispatcher_action("kill_bulk", timeout=20.0, group=args.group, tag=args.tag)
+            if result is None:
+                die("Timed out waiting for dispatcher to process bulk kill request.")
+            if not result.get("ok"):
+                die(result.get("message", "bulk kill request failed"))
+            print(colour("✓", GREEN), result.get("message", "tasks killed"))
+            return
+        killed_q, killed_r = kill_by_filter_direct(group=args.group, tag=args.tag)
+        total = len(killed_q) + len(killed_r)
+        if total == 0:
+            print(colour("·", GREY), "No matching queued/running tasks to kill.")
+            return
+        print(colour("✓", GREEN),
+              f"Killed {total} task{'s' if total != 1 else ''} "
+              f"({len(killed_r)} running, {len(killed_q)} queued).")
+        return
+
+    if not args.task_id:
+        die("Provide a TASK_ID or --group/--tag.")
+
     if is_dispatcher_running():
         result = dispatcher_action("kill_task", timeout=15.0, task_ref=args.task_id)
         if result is None:
@@ -682,12 +775,49 @@ def cmd_kill_task(args) -> None:
 
 
 def cmd_priority(args) -> None:
+    if args.group or args.tag:
+        if len(args.args) != 1:
+            die("With --group/--tag, pass only PRIORITY: gpu-scheduler priority --group G PRIORITY")
+        try:
+            priority = int(args.args[0])
+        except ValueError:
+            die(f"PRIORITY must be an integer, got: {args.args[0]!r}")
+        if is_dispatcher_running():
+            result = dispatcher_action(
+                "set_priority_bulk",
+                timeout=10.0,
+                priority=priority,
+                group=args.group,
+                tag=args.tag,
+            )
+            if result is None:
+                die("Timed out waiting for dispatcher to process bulk priority request.")
+            if not result.get("ok"):
+                die(result.get("message", "bulk priority request failed"))
+            print(colour("✓", GREEN), result.get("message", "priority changed"))
+            return
+        updated = set_priority_by_filter_direct(priority, group=args.group, tag=args.tag)
+        if not updated:
+            print(colour("·", GREY), "No matching queued tasks to reprioritize.")
+            return
+        print(colour("✓", GREEN),
+              f"Updated priority to {priority} for {len(updated)} queued task{'s' if len(updated) != 1 else ''}.")
+        return
+
+    if len(args.args) != 2:
+        die("Usage: gpu-scheduler priority TASK_ID PRIORITY  (or --group G PRIORITY / --tag T PRIORITY)")
+    task_ref = args.args[0]
+    try:
+        priority = int(args.args[1])
+    except ValueError:
+        die(f"PRIORITY must be an integer, got: {args.args[1]!r}")
+
     if is_dispatcher_running():
         result = dispatcher_action(
             "set_priority",
             timeout=10.0,
-            task_ref=args.task_id,
-            priority=args.priority,
+            task_ref=task_ref,
+            priority=priority,
         )
         if result is None:
             die("Timed out waiting for dispatcher to process priority request.")
@@ -697,11 +827,57 @@ def cmd_priority(args) -> None:
         return
 
     try:
-        task_id, old_priority, new_priority = set_queued_task_priority(args.task_id, args.priority)
+        task_id, old_priority, new_priority = set_queued_task_priority(task_ref, priority)
     except (LookupError, ValueError) as exc:
         _die_task_action(exc)
     print(colour("✓", GREEN),
           f"Priority changed for {colour(task_id, CYAN)}: {old_priority} -> {new_priority}.")
+
+
+# ── groups / group-limit ──────────────────────────────────────────────────────
+
+def cmd_groups(args) -> None:
+    with open_store() as store:
+        groups = store.list_groups()
+    if args.json:
+        print(json.dumps(groups, indent=2))
+        return
+    if not groups:
+        print(colour("No task groups found.", GREY))
+        return
+    print(colour(f"Task groups ({len(groups)}):", BOLD))
+    for g in groups:
+        lim = f"max_running={g['max_running']}" if g["max_running"] else "unlimited"
+        tags_s = f"  tags={','.join(g['tags'])}" if g["tags"] else ""
+        print(
+            f"  {colour(g['group_id'], CYAN)}  "
+            f"run={g['running']}  queue={g['queue']}  done={g['done']}  fail={g['failed']}  "
+            f"total={g['total']}  [{lim}]{tags_s}"
+        )
+
+
+def cmd_group_limit(args) -> None:
+    raw = str(args.limit).strip().lower()
+    if raw in ("off", "none", "0", "unlimited"):
+        limit = None
+    else:
+        try:
+            limit = int(raw)
+        except ValueError:
+            die(f"LIMIT must be a positive integer or 'off', got: {args.limit!r}")
+        if limit < 1:
+            die("LIMIT must be >= 1 or 'off'")
+
+    with open_store() as store:
+        found = store.set_group_limit(args.group_id, limit)
+    if not found:
+        die(f"group not found: {args.group_id}")
+    signal_dispatcher()
+    if limit is None:
+        print(colour("✓", GREEN), f"Removed concurrency cap on group {colour(args.group_id, CYAN)}.")
+    else:
+        print(colour("✓", GREEN),
+              f"Set max_running={limit} on group {colour(args.group_id, CYAN)}.")
 
 
 # ── kill-gpu / add-gpu ────────────────────────────────────────────────────────
@@ -1022,6 +1198,9 @@ def cmd_gc(args) -> None:
 # ── wait ──────────────────────────────────────────────────────────────────────
 
 def cmd_wait(args) -> None:
+    if not args.task_ids and not args.group and not args.tag:
+        die("Provide at least one TASK_ID, --group, or --tag.")
+
     deadline = None
     if args.timeout is not None:
         try:
@@ -1030,8 +1209,14 @@ def cmd_wait(args) -> None:
             die(str(exc))
 
     with open_store() as store:
+        ids: list[str] = []
+        if args.group or args.tag:
+            matched = store.resolve_task_ids_by_filter(group=args.group, tag=args.tag)
+            if not matched:
+                die("No tasks matched the given --group/--tag filter.")
+            ids.extend(matched)
         try:
-            ids = [store.resolve_task_id_prefix(ref) for ref in args.task_ids]
+            ids.extend(store.resolve_task_id_prefix(ref) for ref in args.task_ids)
         except (LookupError, ValueError) as exc:
             die(str(exc))
 
@@ -1089,7 +1274,7 @@ def main() -> None:
     p_init.add_argument("--poll", type=float, default=None,
                         help=f"Dispatcher poll interval in seconds (default: {DEFAULT_CONFIG['poll_interval']})")
     p_init.add_argument("--tasks-per-gpu", type=int, default=None,
-                        help=f"Max concurrent tasks per GPU (default: {DEFAULT_CONFIG['tasks_per_gpu']}).")
+                        help=f"Max concurrent slot tasks per GPU (default: {DEFAULT_CONFIG['tasks_per_gpu']}).")
     p_init.add_argument("--ready-free-frac", type=float, default=None,
                         help=f"Required free VRAM fraction before first task on an idle GPU (default: {DEFAULT_CONFIG['gpu_ready_free_frac']}).")
     p_init.add_argument("--ready-timeout", type=float, default=None,
@@ -1098,8 +1283,12 @@ def main() -> None:
                         help=f"Seconds between nvidia-smi telemetry samples; 0 disables (default: {DEFAULT_CONFIG['metrics_interval']}).")
     p_init.add_argument("--db-path", default=None, metavar="PATH",
                         help="Custom path for SQLite state.db (useful when $HOME is on NFS).")
+    p_init.add_argument("--vram-headroom", type=float, default=None, metavar="GB",
+                        help="Reserved free VRAM headroom per GPU in GiB for --vram bin-packing (default: 0).")
+    p_init.add_argument("--vram-placement", choices=("best-fit", "spread"), default=None,
+                        help="Placement policy for --vram tasks: 'best-fit' (default) or 'spread'.")
     p_init.add_argument("--drain-after", default=None, metavar="DUR",
-                        help="How long a blocked whole-GPU task waits before GPUs are "
+                        help="How long a blocked exclusive/VRAM task waits before GPUs are "
                              "drained for it (e.g. 10m, 600; 'off' disables; "
                              f"default: {DEFAULT_CONFIG['multi_gpu_drain_sec']:.0f}s).")
 
@@ -1119,6 +1308,17 @@ def main() -> None:
     )
     p_inspect.add_argument("task_id", metavar="TASK_ID", help="Task ID or unique prefix.")
     p_inspect.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+    # groups / group-limit
+    p_groups = sub.add_parser("groups", help="List task groups with state counts, concurrency caps, and tags.")
+    p_groups.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+    p_group_limit = sub.add_parser(
+        "group-limit",
+        help="Set or remove the max_running concurrency cap for a task group.",
+    )
+    p_group_limit.add_argument("group_id", metavar="GROUP_ID", help="Group identifier.")
+    p_group_limit.add_argument("limit", metavar="N|off", help="Max simultaneously running tasks, or 'off'.")
 
     # migrate
     p_migrate = sub.add_parser(
@@ -1143,23 +1343,53 @@ def main() -> None:
     sub.add_parser("clear-queue", help="Delete all pending tasks from the queue.")
 
     # retry / defer / preempt / kill / priority
-    p_retry = sub.add_parser("retry", help="Move a failed task back to the queue.")
-    p_retry.add_argument("task_id", metavar="TASK_ID", help="Failed task ID or unique prefix.")
+    p_retry = sub.add_parser("retry", help="Move failed task(s) back to the queue.")
+    p_retry.add_argument("task_id", nargs="?", default=None, metavar="TASK_ID",
+                         help="Failed task ID or unique prefix.")
+    p_retry.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                         help="Retry all failed tasks in GROUP_ID.")
+    p_retry.add_argument("--tag", default=None, metavar="TAG",
+                         help="Retry all failed tasks with TAG.")
 
-    p_defer = sub.add_parser("defer", help="Kill a running task and put it back in the queue.")
-    p_defer.add_argument("task_id", metavar="TASK_ID", help="Running task ID or unique prefix.")
+    p_defer = sub.add_parser("defer", help="Kill running task(s) and put them back in the queue.")
+    p_defer.add_argument("task_id", nargs="?", default=None, metavar="TASK_ID",
+                         help="Running task ID or unique prefix.")
+    p_defer.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                         help="Defer all running tasks in GROUP_ID.")
+    p_defer.add_argument("--tag", default=None, metavar="TAG",
+                         help="Defer all running tasks with TAG.")
+
     p_preempt = sub.add_parser("preempt", help="Alias for defer.")
-    p_preempt.add_argument("task_id", metavar="TASK_ID", help="Running task ID or unique prefix.")
+    p_preempt.add_argument("task_id", nargs="?", default=None, metavar="TASK_ID",
+                           help="Running task ID or unique prefix.")
+    p_preempt.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                           help="Defer all running tasks in GROUP_ID.")
+    p_preempt.add_argument("--tag", default=None, metavar="TAG",
+                           help="Defer all running tasks with TAG.")
 
-    p_kill = sub.add_parser("kill", help="Kill a queued/running task and move it to failed without a return code.")
-    p_kill.add_argument("task_id", metavar="TASK_ID", help="Queued/running task ID or unique prefix.")
+    p_kill = sub.add_parser("kill", help="Kill queued/running task(s) and move them to failed without a return code.")
+    p_kill.add_argument("task_id", nargs="?", default=None, metavar="TASK_ID",
+                        help="Queued/running task ID or unique prefix.")
+    p_kill.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                        help="Kill all queued/running tasks in GROUP_ID.")
+    p_kill.add_argument("--tag", default=None, metavar="TAG",
+                        help="Kill all queued/running tasks with TAG.")
 
-    p_priority = sub.add_parser("priority", help="Change a queued task's priority.")
-    p_priority.add_argument("task_id", metavar="TASK_ID", help="Queued task ID or unique prefix.")
-    p_priority.add_argument("priority", type=int, metavar="PRIORITY", help="New integer priority; lower runs first.")
+    p_priority = sub.add_parser("priority", help="Change queued task priority (single task or --group/--tag).")
+    p_priority.add_argument("args", nargs="+", metavar="ARG",
+                            help="TASK_ID PRIORITY, or just PRIORITY with --group/--tag.")
+    p_priority.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                            help="Reprioritize all queued tasks in GROUP_ID.")
+    p_priority.add_argument("--tag", default=None, metavar="TAG",
+                            help="Reprioritize all queued tasks with TAG.")
+
     p_set_priority = sub.add_parser("set-priority", help="Alias for priority.")
-    p_set_priority.add_argument("task_id", metavar="TASK_ID", help="Queued task ID or unique prefix.")
-    p_set_priority.add_argument("priority", type=int, metavar="PRIORITY", help="New integer priority; lower runs first.")
+    p_set_priority.add_argument("args", nargs="+", metavar="ARG",
+                                help="TASK_ID PRIORITY, or just PRIORITY with --group/--tag.")
+    p_set_priority.add_argument("--group", "-g", default=None, metavar="GROUP_ID",
+                                help="Reprioritize all queued tasks in GROUP_ID.")
+    p_set_priority.add_argument("--tag", default=None, metavar="TAG",
+                                help="Reprioritize all queued tasks with TAG.")
 
     # kill-gpu / add-gpu
     p_kill_gpu = sub.add_parser(
@@ -1182,8 +1412,10 @@ def main() -> None:
     p_gc.add_argument("--dry-run", "-n", action="store_true", help="Report what would be removed without deleting anything.")
 
     # wait
-    p_wait = sub.add_parser("wait", help="Block until the given tasks finish; exit 0 only if all succeeded.")
-    p_wait.add_argument("task_ids", nargs="+", metavar="TASK_ID", help="Task ID(s) or unique prefixes to wait for.")
+    p_wait = sub.add_parser("wait", help="Block until the given tasks (or --group/--tag) finish; exit 0 only if all succeeded.")
+    p_wait.add_argument("task_ids", nargs="*", metavar="TASK_ID", help="Task ID(s) or unique prefixes to wait for.")
+    p_wait.add_argument("--group", "-g", default=None, metavar="GROUP_ID", help="Wait for all tasks in GROUP_ID.")
+    p_wait.add_argument("--tag", default=None, metavar="TAG", help="Wait for all tasks with TAG.")
     p_wait.add_argument("--timeout", "-t", default=None, metavar="DUR", help="Give up after DUR (e.g. 90s, 15m, 2h); exit 124.")
 
     # nuke
@@ -1199,6 +1431,8 @@ def main() -> None:
         "restart":      cmd_restart,
         "status":       cmd_status,
         "inspect":      cmd_inspect,
+        "groups":       cmd_groups,
+        "group-limit":  cmd_group_limit,
         "migrate":      cmd_migrate,
         "logs":         cmd_logs,
         "pause":        cmd_pause,

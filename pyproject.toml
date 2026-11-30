@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpu-scheduler"
-version = "2.0.0"
+version = "2.1.0"
 description = "Lightweight user-space GPU job scheduler for a single Unix user on a multi-GPU machine."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -37,10 +37,13 @@ from tasks import (
     age_label,
     failed_without_returncode_record,
     format_duration,
+    format_vram_mb,
     is_cpu_task,
     iso_now,
     parse_duration,
     parse_iso,
+    parse_tags,
+    parse_vram_mb,
     safe_priority,
     slots_by_gpu,
     sorted_queue,
@@ -54,12 +57,14 @@ from tasks import (
     task_slot_usage,
     task_timeout_label,
     task_to_queue_record,
+    task_vram_mb,
     used_slots,
+    validate_group_id,
     validate_task_for_launch,
     warmup_summary,
 )
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -101,16 +106,19 @@ ALL_DIRS = [
 # ── Default config ─────────────────────────────────────────────────────────────
 
 DEFAULT_CONFIG = {
-    "gpu_indices":         [],    # List of GPU indices owned by the scheduler
-    "warmup_gb":           0.0,   # Warmup target GB; 0 = auto (80 % of free GPU VRAM)
-    "warmup_enabled":      True,  # Keep idle GPUs warm with a background matmul
-    "poll_interval":       1.0,   # Seconds between dispatcher loop iterations
-    "tasks_per_gpu":       1,     # Max concurrent tasks per GPU (slots per GPU)
-    "gpu_ready_free_frac": 0.90,  # Required free VRAM fraction before first task on idle GPU
-    "gpu_ready_timeout":   30.0,  # Max seconds to wait for VRAM to release
-    "metrics_interval":    10.0,  # Seconds between nvidia-smi telemetry samples; 0 disables
-    "multi_gpu_drain_sec": 600.0, # Blocked whole-GPU task drain threshold; 0 disables
-    "db_path":             None,  # Optional override path for SQLite state.db
+    "gpu_indices":         [],         # List of GPU indices owned by the scheduler
+    "warmup_gb":           0.0,        # Warmup target GB; 0 = auto (80 % of free GPU VRAM)
+    "warmup_enabled":      True,       # Keep idle GPUs warm with a background matmul
+    "poll_interval":       1.0,        # Seconds between dispatcher loop iterations
+    "tasks_per_gpu":       1,          # Max concurrent slot tasks per GPU
+    "gpu_ready_free_frac": 0.90,       # Required free VRAM fraction before first task on idle GPU
+    "gpu_ready_timeout":   30.0,       # Max seconds to wait for VRAM to release
+    "metrics_interval":    10.0,       # Seconds between nvidia-smi telemetry samples; 0 disables
+    "multi_gpu_drain_sec": 600.0,      # Blocked exclusive/VRAM task drain threshold; 0 disables
+    "db_path":             None,       # Optional override path for SQLite state.db
+    "gpu_vram_mb":         {},         # Optional {gpu_index: total_vram_mib} override/cap
+    "vram_headroom_gb":    0.0,        # Reserved free VRAM headroom per GPU for bin-packing (GiB)
+    "vram_placement":      "best-fit", # VRAM bin-packing policy: 'best-fit' or 'spread'
 }
 
 DISPATCHER_STOP_TIMEOUT = 60.0
@@ -137,13 +145,20 @@ def ensure_state_dirs() -> None:
         directory.mkdir(parents=True, exist_ok=True)
 
 
-# ── Task ID ────────────────────────────────────────────────────────────────────
+# ── Task & Group IDs ───────────────────────────────────────────────────────────
 
 def make_task_id() -> str:
     """Generate a unique, sortable task ID: YYYYMMDD_HHMMSS_XXXXXX."""
     ts = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
     suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
     return f"{ts}_{suffix}"
+
+
+def make_group_id(prefix: str = "grp") -> str:
+    """Generate a unique, sortable group ID: <prefix>_YYYYMMDD_HHMMSS_XXXX."""
+    ts = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
+    return f"{prefix}_{ts}_{suffix}"
 
 
 # ── Pause / resume ─────────────────────────────────────────────────────────────
@@ -172,7 +187,7 @@ def load_config() -> dict:
     if not isinstance(cfg, dict):
         raise ValueError("config.json must contain a JSON object")
     for k, v in DEFAULT_CONFIG.items():
-        cfg.setdefault(k, v)
+        cfg.setdefault(k, dict(v) if isinstance(v, dict) else v)
     return cfg
 
 
@@ -195,6 +210,7 @@ def validate_config(cfg: dict) -> dict:
         ready_timeout = float(cfg.get("gpu_ready_timeout", DEFAULT_CONFIG["gpu_ready_timeout"]))
         metrics_interval = float(cfg.get("metrics_interval", DEFAULT_CONFIG["metrics_interval"]))
         drain_sec = float(cfg.get("multi_gpu_drain_sec", DEFAULT_CONFIG["multi_gpu_drain_sec"]))
+        vram_headroom_gb = float(cfg.get("vram_headroom_gb", DEFAULT_CONFIG["vram_headroom_gb"]))
     except (TypeError, ValueError):
         raise ValueError("numeric config values must be valid numbers")
 
@@ -212,6 +228,28 @@ def validate_config(cfg: dict) -> dict:
         raise ValueError("metrics_interval must be >= 0")
     if drain_sec < 0:
         raise ValueError("multi_gpu_drain_sec must be >= 0")
+    if vram_headroom_gb < 0:
+        raise ValueError("vram_headroom_gb must be >= 0")
+
+    vram_placement = str(cfg.get("vram_placement", DEFAULT_CONFIG["vram_placement"])).strip().lower()
+    if vram_placement not in {"best-fit", "spread"}:
+        raise ValueError("vram_placement must be 'best-fit' or 'spread'")
+
+    raw_gpu_vram = cfg.get("gpu_vram_mb", {})
+    if raw_gpu_vram is None:
+        raw_gpu_vram = {}
+    if not isinstance(raw_gpu_vram, dict):
+        raise ValueError("gpu_vram_mb must be an object mapping GPU index -> MiB")
+    gpu_vram_mb: dict[str, int] = {}
+    for k, v in raw_gpu_vram.items():
+        try:
+            idx = int(k)
+            mib = int(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid gpu_vram_mb entry: {k!r}: {v!r}")
+        if idx < 0 or mib <= 0:
+            raise ValueError(f"gpu_vram_mb entries must have GPU index >= 0 and MiB > 0: {k!r}: {v!r}")
+        gpu_vram_mb[str(idx)] = mib
 
     raw_db_path = cfg.get("db_path", DEFAULT_CONFIG["db_path"])
     if raw_db_path is not None and (not isinstance(raw_db_path, str) or not raw_db_path.strip()):
@@ -228,6 +266,9 @@ def validate_config(cfg: dict) -> dict:
     normalized["metrics_interval"] = metrics_interval
     normalized["multi_gpu_drain_sec"] = drain_sec
     normalized["db_path"] = raw_db_path.strip() if isinstance(raw_db_path, str) else None
+    normalized["gpu_vram_mb"] = gpu_vram_mb
+    normalized["vram_headroom_gb"] = vram_headroom_gb
+    normalized["vram_placement"] = vram_placement
     return normalized
 
 
@@ -612,6 +653,119 @@ def preempt_running_task_direct(
         return _run(store)
     with open_store() as st:
         return _run(st)
+
+
+def delete_queued_by_filter_direct(
+    *,
+    group: str | None = None,
+    tag: str | None = None,
+    store: TaskStore | None = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Delete all queued tasks matching *group*/*tag* offline and cascade dependents."""
+    if store is not None:
+        return store.delete_queued_by_filter(group=group, tag=tag)
+    with open_store() as st:
+        return st.delete_queued_by_filter(group=group, tag=tag)
+
+
+def kill_by_filter_direct(
+    *,
+    group: str | None = None,
+    tag: str | None = None,
+    store: TaskStore | None = None,
+) -> tuple[list[str], list[str]]:
+    """Kill all queued and running tasks matching *group*/*tag* offline."""
+    def _run(st: TaskStore) -> tuple[list[str], list[str]]:
+        killed_queued = st.kill_queued_by_filter(group=group, tag=tag)
+        running_ids = st.resolve_task_ids_by_filter(group=group, tag=tag, states=("running",))
+        killed_running: list[str] = []
+        for tid in running_ids:
+            task = st.get_task(tid)
+            if not task:
+                continue
+            pid = task.get("pid")
+            if pid:
+                kill_process_tree(int(pid), expected_starttime=task.get("pid_starttime"))
+            st.finalize_task(
+                tid,
+                returncode=None,
+                note="killed via gpu-scheduler kill",
+                event="killed",
+            )
+            cleanup_exit_code(tid)
+            killed_running.append(tid)
+        return killed_queued, killed_running
+
+    if store is not None:
+        return _run(store)
+    with open_store() as st:
+        return _run(st)
+
+
+def preempt_by_filter_direct(
+    *,
+    group: str | None = None,
+    tag: str | None = None,
+    fresh_enqueue_time: bool = True,
+    store: TaskStore | None = None,
+) -> list[str]:
+    """Defer all running tasks matching *group*/*tag* back to queue offline."""
+    def _run(st: TaskStore) -> list[str]:
+        running_ids = st.resolve_task_ids_by_filter(group=group, tag=tag, states=("running",))
+        deferred: list[str] = []
+        for tid in running_ids:
+            task = st.get_task(tid)
+            if not task:
+                continue
+            pid = task.get("pid")
+            if pid:
+                kill_process_tree(int(pid), expected_starttime=task.get("pid_starttime"))
+            st.requeue_task(
+                tid,
+                fresh_enqueue_time=fresh_enqueue_time,
+                event="deferred",
+                close_open_attempt=True,
+                attempt_note="deferred (dispatcher stopped)",
+            )
+            cleanup_exit_code(tid)
+            deferred.append(tid)
+        return deferred
+
+    if store is not None:
+        return _run(store)
+    with open_store() as st:
+        return _run(st)
+
+
+def set_priority_by_filter_direct(
+    priority: int,
+    *,
+    group: str | None = None,
+    tag: str | None = None,
+    store: TaskStore | None = None,
+) -> list[tuple[str, int, int]]:
+    """Update priority for all queued tasks matching *group*/*tag* offline."""
+    if store is not None:
+        return store.set_priority_by_filter(priority, group=group, tag=tag)
+    with open_store() as st:
+        return st.set_priority_by_filter(priority, group=group, tag=tag)
+
+
+def retry_failed_by_filter_direct(
+    *,
+    group: str | None = None,
+    tag: str | None = None,
+    store: TaskStore | None = None,
+) -> list[str]:
+    """Retry all failed tasks matching *group*/*tag* offline."""
+    if store is not None:
+        ids = store.retry_failed_by_filter(group=group, tag=tag)
+    else:
+        with open_store() as st:
+            ids = st.retry_failed_by_filter(group=group, tag=tag)
+    for tid in ids:
+        cleanup_exit_code(tid)
+    return ids
 
 
 # ── Dispatcher IPC (Unix socket with requests/ fallback) ─────────────────────

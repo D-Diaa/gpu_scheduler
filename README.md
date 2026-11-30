@@ -16,17 +16,27 @@ restarts.
 
 - FIFO queueing within integer priority buckets.
 - Configurable GPU pool and `tasks_per_gpu` slot count.
+- **VRAM-aware bin-packing** (`--vram 12G`, `--vram 8192M`): dynamically packs
+  multiple tasks onto a GPU based on free VRAM (best-fit or spread placement,
+  configurable headroom, heterogeneous GPU support, and VRAM anti-starvation
+  draining).
+- **Per-process GPU VRAM telemetry** via `nvidia-smi --query-compute-apps` so
+  co-located tasks record individual process-tree peak VRAM.
 - Per-task GPU counts, with `--exclusive` whole-GPU allocation when needed.
 - CPU-only tasks that share the same priority/dependency queue without taking a
   GPU slot.
 - Per-task working directory, environment variables, and stdout/stderr logs.
-- Dependency support with `gpu-enqueue --after`.
+- **Job names, tags, groups, and concurrency caps**: `--name`, `--tag`,
+  `--group`, `--max-running N`, `--after-group`, `groups`/`group-limit`, and
+  bulk `kill`/`defer`/`retry`/`priority`/`wait`/`gpu-delete` by `--group` or
+  `--tag`.
+- Dependency support with `gpu-enqueue --after` and `--after-group`.
 - Job arrays (`gpu-enqueue --array N`) for parameter sweeps: one command fans
-  out into indexed tasks with `GPU_SCHEDULER_ARRAY_INDEX` set.
+  out into indexed tasks in a shared group with `GPU_SCHEDULER_ARRAY_INDEX` set.
 - Per-task wall-clock timeouts (`--timeout`) that kill a task if it runs too long.
 - Per-task auto-retry (`--retries N`) that requeues on nonzero exit or timeout.
-- Anti-starvation draining: a blocked whole-GPU task reserves GPUs and
-  suspends same-priority backfill on them until it can launch
+- Anti-starvation draining: a blocked whole-GPU or large-VRAM task reserves GPUs
+  and suspends same-priority backfill on them until it can launch
   (`multi_gpu_drain_sec`).
 - History garbage collection (`gpu-scheduler gc`) for old task records and logs.
 - Queue pause/resume to stop dispatching without affecting running tasks.
@@ -35,7 +45,7 @@ restarts.
 - Live GPU add/remove via config reload; removed GPUs have running tasks killed
   and requeued.
 - Failed-task retry, running-task defer/preempt, queued/running task kill, and
-  queued-task priority edits.
+  queued-task priority edits (single-task or bulk by `--group`/`--tag`).
 - Durable task state across dispatcher restarts.
 - Non-blocking dispatcher event loop: enqueue/delete/kill operations wake the
   dispatcher immediately without waiting for the next poll tick.
@@ -149,7 +159,8 @@ gpu-scheduler init --gpus 0,1,2 --tasks-per-gpu 4
 gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 gpu-scheduler init --gpus 0,1 --no-warmup
 gpu-scheduler init --gpus 0,1 --metrics-interval 10 # GPU telemetry sampling (0 disables)
-gpu-scheduler init --gpus 0,1 --drain-after 5m      # whole-GPU anti-starvation ('off' disables)
+gpu-scheduler init --gpus 0,1 --drain-after 5m      # exclusive/VRAM anti-starvation ('off' disables)
+gpu-scheduler init --gpus 0,1 --vram-headroom 2 --vram-placement best-fit  # VRAM bin-packing options
 gpu-scheduler init --gpus 0,1 --db-path /local/ssd/gpu_sched.db  # custom state.db path (e.g. if $HOME is NFS)
 
 gpu-scheduler start
@@ -159,6 +170,8 @@ gpu-scheduler restart
 gpu-scheduler status
 gpu-scheduler inspect <task_id>         # metadata, per-attempt history, and event log
 gpu-scheduler inspect <task_id> --json  # machine-readable task history
+gpu-scheduler groups [--json]           # list task groups, state counts, caps, and tags
+gpu-scheduler group-limit <group> <N|off>  # adjust a group's max_running cap live
 gpu-scheduler migrate --dry-run         # preview v1 JSON -> v2 SQLite migration
 
 gpu-scheduler logs
@@ -170,16 +183,16 @@ gpu-scheduler pause                   # stop draining the queue
 gpu-scheduler resume                  # resume draining the queue
 
 gpu-scheduler clear-queue
-gpu-scheduler retry <failed_task_id>
-gpu-scheduler defer <running_task_id>
+gpu-scheduler retry <failed_task_id>                  # or: retry --group G / --tag T
+gpu-scheduler defer <running_task_id>                 # or: defer --group G / --tag T
 gpu-scheduler preempt <running_task_id>
-gpu-scheduler kill <queued_or_running_task_id>
-gpu-scheduler priority <queued_task_id> -5
+gpu-scheduler kill <queued_or_running_task_id>        # or: kill --group G / --tag T
+gpu-scheduler priority <queued_task_id> -5            # or: priority --group G -5 / --tag T -5
 gpu-scheduler kill-gpu 2
 gpu-scheduler add-gpu 3
 gpu-scheduler stats                   # usage stats over the last 7 days
 gpu-scheduler stats --days 30 --json  # machine-readable usage stats
-gpu-scheduler wait <id1> <id2> --timeout 2h  # block until tasks finish
+gpu-scheduler wait <id1> <id2> --timeout 2h           # or: wait --group G / --tag T
 gpu-scheduler gc                      # prune done/failed history older than 30 days
 gpu-scheduler gc --days 7 --dry-run   # preview what a 7-day prune would remove
 gpu-scheduler nuke
@@ -242,20 +255,22 @@ Add a Bash script to the queue:
 
 ```bash
 gpu-enqueue ./train.sh
-gpu-enqueue ./train.sh --workdir /data/experiment-a
+gpu-enqueue ./train.sh --workdir /data/experiment-a --name resnet-base
 gpu-enqueue ./eval.sh --env MODEL=/ckpt/best.pt --env BATCH=64
 gpu-enqueue ./urgent.sh --priority -1
 gpu-enqueue ./sweep.sh --priority 10
 gpu-enqueue ./train_ddp.sh --gpus 2
+gpu-enqueue ./small_eval.sh --vram 12G          # bin-pack by VRAM (e.g. 12G, 12.5GiB, 8192M)
 gpu-enqueue ./memory_hungry_train.sh --exclusive
 gpu-enqueue ./preprocess.sh --cpu
 gpu-enqueue ./eval.sh --after <task_id>
+gpu-enqueue ./aggregate.sh --after-group sweep1 # wait for every task in group sweep1
 gpu-enqueue ./long_train.sh --timeout 2h
 gpu-enqueue ./flaky.sh --retries 3
 gpu-enqueue ./long_train.sh --timeout 1h30m --retries 2
 gpu-enqueue ./train.sh --follow
-gpu-enqueue ./sweep.sh --array 8 --env CONFIG=configs/run_{i}.yaml
-gpu-enqueue ./sweep.sh --array 2-5      # indices 2,3,4,5
+gpu-enqueue ./sweep.sh --array 8 --group sweep1 --max-running 2 --tag resnet,v21 --name "run-{i}" --env CONFIG=configs/run_{i}.yaml
+gpu-enqueue ./sweep.sh --array 2-5      # indices 2,3,4,5 (auto-generates group ID)
 ```
 
 Lower priority numbers run first. Within the same priority, tasks run FIFO by
@@ -263,11 +278,14 @@ Lower priority numbers run first. Within the same priority, tasks run FIFO by
 waits for `N` fully idle managed GPUs, reserves every slot on those GPUs, and
 runs with a comma-separated `CUDA_VISIBLE_DEVICES` value. `--exclusive` gives a
 single-GPU task the same whole-GPU guarantee; it reserves every slot on its GPU
-when `tasks_per_gpu` is greater than one. If an earlier task at the same priority
+when `tasks_per_gpu` is greater than one. `--vram SIZE` enables VRAM-aware
+bin-packing (`best-fit` by default, or `spread`), allowing multiple VRAM-tagged
+tasks to share a GPU up to its usable VRAM capacity (`total - vram_headroom_gb`)
+and supporting heterogeneous GPU pools. If an earlier task at the same priority
 cannot fit yet, later same-priority tasks may backfill; lower priority tasks do
-not jump it. Once a blocked whole-GPU task has waited `multi_gpu_drain_sec`
-(default 10 minutes), the GPUs it needs are pinned, stop accepting backfill, and
-drain to idle so the task can launch.
+not jump it. Once a blocked whole-GPU or VRAM-constrained task has waited
+`multi_gpu_drain_sec` (default 10 minutes), the GPUs it needs are pinned, stop
+accepting backfill, and drain until the task can launch.
 
 `--follow` (`-f`) stays attached after enqueueing, streaming the task's log to
 stdout until it finishes and exiting with the task's return code (status lines go
@@ -276,10 +294,15 @@ Not compatible with `--array`.
 
 `--array N` enqueues a job array: `N` independent tasks with indices `0..N-1`
 (or `--array A-B` for an inclusive range). Each task carries the same script,
-priority, GPU count, timeout, retries, and dependencies; its environment gets
-`GPU_SCHEDULER_ARRAY_INDEX` and `GPU_SCHEDULER_ARRAY_SIZE`, and the literal
-token `{i}` in `--env` values is replaced by the task's index. One task ID is
-printed per line, and array siblings dispatch in index order.
+priority, GPU count, VRAM request, timeout, retries, tags, and dependencies; its
+environment gets `GPU_SCHEDULER_ARRAY_INDEX` and `GPU_SCHEDULER_ARRAY_SIZE`, and
+the literal token `{i}` in `--env` and `--name` values is replaced by the task's
+index. An array automatically gets a shared `group_id` (or uses `--group`). One
+task ID is printed per line, and array siblings dispatch in index order.
+
+`--max-running N` caps how many tasks in the same `--group` (or `--array`) can
+run concurrently. A group at its cap yields cleanly so other groups and
+lower-priority tasks are never starved.
 
 `--cpu` runs the task through the same dispatcher queue without reserving a GPU
 or GPU slot. CPU tasks still honor priority, FIFO order, dependencies, retries,
@@ -297,7 +320,8 @@ environment, `array_index`, and timeout, appending new output to the task log
 with an attempt banner; the `attempt` field tracks how many retries have
 occurred.
 
-`--after` accepts full IDs or unique prefixes. Dependencies are stored as full
+`--after` accepts full IDs or unique prefixes; `--after-group` depends on every
+task currently in the referenced group(s). Dependencies are stored as full
 task IDs. If any dependency fails or is deleted, queued dependents are
 cascade-failed.
 
@@ -308,16 +332,19 @@ Scheduler-managed variables cannot be overridden through `--env`:
 
 ### `gpu-delete`
 
-Delete pending tasks:
+Delete pending tasks (by task ID, `--group`, or `--tag`):
 
 ```bash
 gpu-delete <task_id_or_unique_prefix>
 gpu-delete <id1> <id2>
+gpu-delete --group sweep1
+gpu-delete --tag eval
 ```
 
 Only queued tasks can be deleted. Running tasks are not stopped by
-`gpu-delete`; use `gpu-scheduler kill <task_id>` to stop a queued or running
-task and mark it failed. Deleting a queued task cascade-fails queued dependents.
+`gpu-delete`; use `gpu-scheduler kill <task_id>` (or `kill --group`/`--tag`) to
+stop queued or running tasks and mark them failed. Deleting a queued task
+cascade-fails queued dependents.
 
 ### `gpu-status`
 
@@ -329,6 +356,8 @@ gpu-status --watch
 gpu-status --queue
 gpu-status --done 20 --failed 20
 gpu-status --state failed --script train.sh --since 24h
+gpu-status --group sweep1
+gpu-status --tag resnet --json
 gpu-status --json          # done/failed bounded to 100 most recent (+ exact counts)
 gpu-status --json --all    # full un-truncated history
 ```
@@ -372,6 +401,9 @@ The dispatcher sets:
 | `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index, kept for compatibility, or empty for `--cpu` |
 | `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, or empty for `--cpu` |
 | `GPU_SCHEDULER_GPU_COUNT` | Number of assigned GPUs |
+| `GPU_SCHEDULER_GROUP_ID` | Group ID when `--group` or `--array` is set |
+| `GPU_SCHEDULER_TASK_NAME` | Display name when `--name` is set |
+| `GPU_SCHEDULER_VRAM_MB` | Requested per-GPU VRAM in MiB when `--vram` is set |
 
 Inside CUDA frameworks, assigned GPUs are usually visible as local devices
 `0..N-1` because `CUDA_VISIBLE_DEVICES` remaps the selected physical GPUs.

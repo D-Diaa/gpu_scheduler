@@ -49,6 +49,7 @@ from common import (
     cleanup_exit_code,
     ensure_state_dirs,
     format_duration,
+    format_vram_mb,
     is_cpu_task,
     is_paused,
     iso_now,
@@ -66,6 +67,7 @@ from common import (
     signal_process_tree,
     task_gpu_indices,
     task_requires_exclusive_gpus,
+    task_vram_mb,
     terminate_process_group,
     validate_config,
     validate_task_for_launch,
@@ -73,10 +75,11 @@ from common import (
     write_file_atomic,
 )
 from ipc import IpcServer, send_response
-from nvidia import AsyncSmiProbe, MetricsSampler
+from nvidia import AsyncSmiProbe, MetricsSampler, query_gpu_vram_totals
 from scheduler import (
     GPU,
     Allocation,
+    BulkKillGroup,
     DrainTracker,
     PendingKill,
     PendingLaunch,
@@ -165,6 +168,7 @@ class Dispatcher:
         self._dying_warmups: list[tuple[subprocess.Popen, float]] = []
         self._was_paused        = is_paused()
         self._next_results_gc   = 0.0
+        self._vram_probed_gpus: set[int] = set()
         self._metrics           = MetricsSampler(self.log)
         self._drain             = DrainTracker(self.log)
         self._ipc               = IpcServer(SOCKET_FILE, log=self.log)
@@ -201,12 +205,43 @@ class Dispatcher:
 
     # ── Initialisation ────────────────────────────────────────────────────────
 
+    def _vram_headroom_mb(self) -> int:
+        return max(0, int(round(float(self.config.get("vram_headroom_gb", 0.0)) * 1024.0)))
+
+    def _configured_vram_mb(self, idx: int) -> int | None:
+        raw = self.config.get("gpu_vram_mb") or {}
+        val = raw.get(str(idx))
+        if val is None:
+            val = raw.get(idx)
+        return int(val) if val is not None else None
+
+    def _ensure_vram_totals(self) -> None:
+        """Lazily discover physical GPU VRAM totals on first VRAM-constrained task."""
+        missing = [
+            idx for idx, gpu in self.gpus.items()
+            if gpu.total_vram_mb is None and idx not in self._vram_probed_gpus
+        ]
+        if not missing:
+            return
+        self._vram_probed_gpus.update(missing)
+        discovered = query_gpu_vram_totals(missing)
+        for idx, total_mib in discovered.items():
+            if idx in self.gpus and self.gpus[idx].total_vram_mb is None:
+                self.gpus[idx].total_vram_mb = total_mib
+                self.log.info("GPU %d: detected total VRAM %s (%d MiB).", idx, format_vram_mb(total_mib), total_mib)
+
     def _init_gpus(self) -> None:
         indices = self.config["gpu_indices"]
         tpg     = self.config.get("tasks_per_gpu", 1)
+        headroom_mb = self._vram_headroom_mb()
         _kill_orphaned_warmups(indices)
         for idx in indices:
-            self.gpus[idx] = GPU(idx, tpg)
+            self.gpus[idx] = GPU(
+                idx,
+                tpg,
+                total_vram_mb=self._configured_vram_mb(idx),
+                vram_headroom_mb=headroom_mb,
+            )
         self.log.info(
             "Managing GPUs: %s (tasks_per_gpu=%d).", list(self.gpus.keys()), tpg
         )
@@ -278,6 +313,18 @@ class Dispatcher:
             "metrics_interval", DEFAULT_CONFIG["metrics_interval"])
         self.config["multi_gpu_drain_sec"] = new_cfg.get(
             "multi_gpu_drain_sec", DEFAULT_CONFIG["multi_gpu_drain_sec"])
+        self.config["gpu_vram_mb"]         = new_cfg.get("gpu_vram_mb", {})
+        self.config["vram_headroom_gb"]    = new_cfg.get(
+            "vram_headroom_gb", DEFAULT_CONFIG["vram_headroom_gb"])
+        self.config["vram_placement"]      = new_cfg.get(
+            "vram_placement", DEFAULT_CONFIG["vram_placement"])
+
+        headroom_mb = self._vram_headroom_mb()
+        for idx, gpu in self.gpus.items():
+            gpu.vram_headroom_mb = headroom_mb
+            cfg_vram = self._configured_vram_mb(idx)
+            if cfg_vram is not None:
+                gpu.total_vram_mb = cfg_vram
 
         new_tpg = new_cfg.get("tasks_per_gpu", 1)
         old_tpg = self.config.get("tasks_per_gpu", 1)
@@ -310,10 +357,17 @@ class Dispatcher:
             if gpu.running_count > 0:
                 self._kill_and_requeue_gpu(gpu)
             del self.gpus[idx]
+            self._vram_probed_gpus.discard(idx)
 
         for idx in sorted(new_indices - old_indices):
             self.log.info("GPU %d: adding to managed list.", idx)
-            self.gpus[idx] = GPU(idx, self.config.get("tasks_per_gpu", 1))
+            self.gpus[idx] = GPU(
+                idx,
+                self.config.get("tasks_per_gpu", 1),
+                total_vram_mb=self._configured_vram_mb(idx),
+                vram_headroom_mb=headroom_mb,
+            )
+            self._vram_probed_gpus.discard(idx)
 
         self.log.info(
             "Config reloaded – GPUs: %s, poll=%.1fs, warmup=%s, tasks_per_gpu=%d.",
@@ -633,10 +687,11 @@ class Dispatcher:
         request_action: str | None = None,
         retry_eligible: bool = False,
         client_conn: socket.socket | None = None,
+        bulk_group: BulkKillGroup | None = None,
     ) -> None:
         task = allocation.task
         if task is None or allocation.killing:
-            if client_conn is not None:
+            if client_conn is not None and bulk_group is None:
                 send_response(client_conn, {"ok": False, "message": "task is already being killed"})
             return
 
@@ -650,6 +705,7 @@ class Dispatcher:
                 request_id=request_id,
                 request_action=request_action,
                 client_conn=client_conn,
+                bulk_group=bulk_group,
             )
             return
 
@@ -663,9 +719,38 @@ class Dispatcher:
             request_action=request_action,
             retry_eligible=retry_eligible,
             client_conn=client_conn,
+            bulk_group=bulk_group,
         )
         self.pending_kills.append(kill)
         self._signal_kill(kill, signal.SIGTERM)
+
+    def _complete_bulk_kill_member(self, bulk: BulkKillGroup, task_id: str) -> None:
+        bulk.completed_running.append(task_id)
+        bulk.remaining = max(0, bulk.remaining - 1)
+        if bulk.remaining > 0:
+            return
+        if bulk.action == "preempt_bulk":
+            n = len(bulk.completed_running)
+            self._respond_action(
+                bulk.request_id,
+                bulk.client_conn,
+                ok=True,
+                message=f"deferred {n} running task{'s' if n != 1 else ''}",
+                deferred=bulk.completed_running,
+                count=n,
+            )
+        else:
+            nq = len(bulk.queued_ids)
+            nr = len(bulk.completed_running)
+            self._respond_action(
+                bulk.request_id,
+                bulk.client_conn,
+                ok=True,
+                message=f"killed {nq + nr} task{'s' if (nq + nr) != 1 else ''} ({nr} running, {nq} queued)",
+                killed_queued=bulk.queued_ids,
+                killed_running=bulk.completed_running,
+                count=nq + nr,
+            )
 
     def _resolve_pending_kill_now(
         self,
@@ -678,6 +763,7 @@ class Dispatcher:
         request_id: str | None,
         request_action: str | None,
         client_conn: socket.socket | None = None,
+        bulk_group: BulkKillGroup | None = None,
     ) -> None:
         """A reserved-but-not-launched task: no process to kill, update DB immediately."""
         task = allocation.task
@@ -687,16 +773,19 @@ class Dispatcher:
             self.store.requeue_task(
                 task_id,
                 fresh_enqueue_time=fresh_enqueue_time,
-                event="deferred" if request_action == "preempt" else "requeued",
+                event="deferred" if request_action in ("preempt", "preempt_bulk") else "requeued",
             )
             self.log.info("%s: pending task %s returned to queue.", location, task_id)
         elif fail_without_returncode:
             self._finalize_task(task_id, returncode=None, note=note, event="killed")
             self.log.info("%s: pending task %s killed and moved to failed.", location, task_id)
         self._release_allocation(allocation)
-        self._respond_kill_action(
-            request_id, client_conn, request_action, task_id, location, allocation,
-        )
+        if bulk_group is not None:
+            self._complete_bulk_kill_member(bulk_group, task_id)
+        else:
+            self._respond_kill_action(
+                request_id, client_conn, request_action, task_id, location, allocation,
+            )
 
     def _signal_kill(
         self,
@@ -769,7 +858,7 @@ class Dispatcher:
         location = self._allocation_location(allocation)
         metrics = self._build_gpu_metrics(allocation)
         if kill.requeue:
-            event_name = "deferred" if kill.request_action == "preempt" else "gpu_removed"
+            event_name = "deferred" if kill.request_action in ("preempt", "preempt_bulk") else "gpu_removed"
             self.store.requeue_task(
                 task_id,
                 fresh_enqueue_time=kill.fresh_enqueue_time,
@@ -796,14 +885,17 @@ class Dispatcher:
         allocation.killing = False
         self._release_allocation(allocation)
 
-        self._respond_kill_action(
-            kill.request_id,
-            kill.client_conn,
-            kill.request_action,
-            task_id,
-            location,
-            allocation,
-        )
+        if kill.bulk_group is not None:
+            self._complete_bulk_kill_member(kill.bulk_group, task_id)
+        else:
+            self._respond_kill_action(
+                kill.request_id,
+                kill.client_conn,
+                kill.request_action,
+                task_id,
+                location,
+                allocation,
+            )
 
     def _respond_action(
         self,
@@ -858,12 +950,19 @@ class Dispatcher:
 
     @staticmethod
     def _build_gpu_metrics(allocation: Allocation) -> dict | None:
-        if allocation.metric_samples <= 0:
+        if allocation.metric_samples <= 0 and allocation.metric_proc_samples <= 0:
             return None
-        metrics = {
-            "samples": allocation.metric_samples,
-            "peak_mem_mib": int(allocation.metric_peak_mem),
+        metrics: dict = {
+            "samples": max(allocation.metric_samples, allocation.metric_proc_samples),
         }
+        if allocation.metric_proc_samples > 0 and allocation.metric_peak_proc_mem > 0:
+            metrics["peak_mem_mib"] = int(allocation.metric_peak_proc_mem)
+            metrics["mem_source"] = "process"
+            if allocation.metric_peak_mem > 0:
+                metrics["gpu_peak_mem_mib"] = int(allocation.metric_peak_mem)
+        else:
+            metrics["peak_mem_mib"] = int(allocation.metric_peak_mem)
+            metrics["mem_source"] = "gpu"
         if allocation.metric_util_samples:
             metrics["avg_util"] = round(
                 allocation.metric_util_sum / allocation.metric_util_samples, 1
@@ -937,6 +1036,47 @@ class Dispatcher:
             client_conn=client_conn,
         )
 
+    def _request_preempt_bulk(
+        self,
+        request_id: str | None,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        client_conn: socket.socket | None = None,
+    ) -> None:
+        matching_ids = self.store.resolve_task_ids_by_filter(
+            group=group, tag=tag, states=("running",)
+        )
+        targets = [
+            self.allocations[tid]
+            for tid in matching_ids
+            if tid in self.allocations and not self.allocations[tid].killing
+        ]
+        if not targets:
+            self._respond_action(
+                request_id,
+                client_conn,
+                ok=True,
+                message="no matching running tasks to defer",
+                deferred=[],
+                count=0,
+            )
+            return
+        bulk = BulkKillGroup(
+            action="preempt_bulk",
+            request_id=request_id,
+            client_conn=client_conn,
+            running_ids=[a.task["id"] for a in targets],
+        )
+        for alloc in targets:
+            self._kill_allocation(
+                alloc,
+                requeue=True,
+                fresh_enqueue_time=True,
+                request_action="preempt_bulk",
+                bulk_group=bulk,
+            )
+
     def _request_kill_task(
         self,
         request_id: str | None,
@@ -980,6 +1120,70 @@ class Dispatcher:
             state="queue",
         )
 
+    def _request_kill_bulk(
+        self,
+        request_id: str | None,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        client_conn: socket.socket | None = None,
+    ) -> None:
+        # 1. Fail all queued tasks first so none can slip onto GPUs freed by dying siblings.
+        queued_killed = self.store.kill_queued_by_filter(
+            group=group,
+            tag=tag,
+            note="killed before start via gpu-scheduler kill",
+        )
+        for tid in queued_killed:
+            alloc = self.allocations.get(tid)
+            if alloc is not None and alloc.pending:
+                self._release_allocation(alloc)
+            self._drain.clear_task(tid)
+            self._cleanup_exit_code(tid)
+
+        # 2. Terminate all matching running tasks in parallel.
+        running_ids = self.store.resolve_task_ids_by_filter(
+            group=group, tag=tag, states=("running",)
+        )
+        targets = [
+            self.allocations[tid]
+            for tid in running_ids
+            if tid in self.allocations and not self.allocations[tid].killing
+        ]
+        if not targets:
+            nq = len(queued_killed)
+            self._respond_action(
+                request_id,
+                client_conn,
+                ok=True,
+                message=(
+                    f"killed {nq} queued task{'s' if nq != 1 else ''}"
+                    if nq
+                    else "no matching queued/running tasks to kill"
+                ),
+                killed_queued=queued_killed,
+                killed_running=[],
+                count=nq,
+            )
+            return
+
+        bulk = BulkKillGroup(
+            action="kill_bulk",
+            request_id=request_id,
+            client_conn=client_conn,
+            queued_ids=queued_killed,
+            running_ids=[a.task["id"] for a in targets],
+        )
+        for alloc in targets:
+            self._kill_allocation(
+                alloc,
+                requeue=False,
+                fail_without_returncode=True,
+                note="killed via gpu-scheduler kill",
+                request_action="kill_bulk",
+                bulk_group=bulk,
+            )
+
     def _request_delete_task(
         self,
         request_id: str | None,
@@ -1002,6 +1206,33 @@ class Dispatcher:
             message=f"deleted {task_id}",
             task_id=task_id,
             cascaded=[tid for tid, _ in cascaded],
+        )
+
+    def _request_delete_bulk(
+        self,
+        request_id: str | None,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        client_conn: socket.socket | None = None,
+    ) -> None:
+        deleted_ids, cascaded = self.store.delete_queued_by_filter(group=group, tag=tag)
+        for tid in [*deleted_ids, *(dep_id for dep_id, _ in cascaded)]:
+            alloc = self.allocations.get(tid)
+            if alloc is not None and alloc.pending:
+                self._release_allocation(alloc)
+            self._drain.clear_task(tid)
+        self.log.info(
+            "Bulk deleted %d queued task(s) (%d cascaded).", len(deleted_ids), len(cascaded)
+        )
+        self._respond_action(
+            request_id,
+            client_conn,
+            ok=True,
+            message=f"deleted {len(deleted_ids)} queued task{'s' if len(deleted_ids) != 1 else ''}",
+            deleted=deleted_ids,
+            cascaded=[tid for tid, _ in cascaded],
+            count=len(deleted_ids),
         )
 
     def _request_clear_queue(
@@ -1042,6 +1273,27 @@ class Dispatcher:
             priority=queued.get("priority", 0),
         )
 
+    def _request_retry_bulk(
+        self,
+        request_id: str | None,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        client_conn: socket.socket | None = None,
+    ) -> None:
+        retried = self.store.retry_failed_by_filter(group=group, tag=tag)
+        for tid in retried:
+            self._cleanup_exit_code(tid)
+        self.log.info("Bulk retried %d failed task(s).", len(retried))
+        self._respond_action(
+            request_id,
+            client_conn,
+            ok=True,
+            message=f"Retried {len(retried)} failed task{'s' if len(retried) != 1 else ''}.",
+            retried=retried,
+            count=len(retried),
+        )
+
     def _request_set_priority(
         self,
         request_id: str | None,
@@ -1062,6 +1314,30 @@ class Dispatcher:
             task_id=task_id,
             old_priority=old_priority,
             new_priority=new_priority,
+        )
+
+    def _request_set_priority_bulk(
+        self,
+        request_id: str | None,
+        priority: int,
+        *,
+        group: str | None = None,
+        tag: str | None = None,
+        client_conn: socket.socket | None = None,
+    ) -> None:
+        updated = self.store.set_priority_by_filter(priority, group=group, tag=tag)
+        for tid, _old, _new in updated:
+            alloc = self.allocations.get(tid)
+            if alloc is not None and alloc.pending:
+                self._release_allocation(alloc)
+        self._respond_action(
+            request_id,
+            client_conn,
+            ok=True,
+            message=f"updated priority to {priority} for {len(updated)} queued task{'s' if len(updated) != 1 else ''}",
+            updated=[tid for tid, _o, _n in updated],
+            priority=priority,
+            count=len(updated),
         )
 
     def _request_expired(self, request: dict) -> bool:
@@ -1089,8 +1365,22 @@ class Dispatcher:
                 self._respond_action(request_id, client_conn, ok=True, message="pong", pid=os.getpid())
             elif action == "preempt":
                 self._request_preempt(request_id, request.get("task_ref", ""), client_conn=client_conn)
+            elif action == "preempt_bulk":
+                self._request_preempt_bulk(
+                    request_id,
+                    group=request.get("group"),
+                    tag=request.get("tag"),
+                    client_conn=client_conn,
+                )
             elif action == "kill_task":
                 self._request_kill_task(request_id, request.get("task_ref", ""), client_conn=client_conn)
+            elif action == "kill_bulk":
+                self._request_kill_bulk(
+                    request_id,
+                    group=request.get("group"),
+                    tag=request.get("tag"),
+                    client_conn=client_conn,
+                )
             elif action == "set_priority":
                 self._request_set_priority(
                     request_id,
@@ -1098,12 +1388,34 @@ class Dispatcher:
                     int(request.get("priority")),
                     client_conn=client_conn,
                 )
+            elif action == "set_priority_bulk":
+                self._request_set_priority_bulk(
+                    request_id,
+                    int(request.get("priority")),
+                    group=request.get("group"),
+                    tag=request.get("tag"),
+                    client_conn=client_conn,
+                )
             elif action == "delete_task":
                 self._request_delete_task(request_id, request.get("task_ref", ""), client_conn=client_conn)
+            elif action == "delete_bulk":
+                self._request_delete_bulk(
+                    request_id,
+                    group=request.get("group"),
+                    tag=request.get("tag"),
+                    client_conn=client_conn,
+                )
             elif action == "clear_queue":
                 self._request_clear_queue(request_id, client_conn=client_conn)
             elif action == "retry_task":
                 self._request_retry_task(request_id, request.get("task_ref", ""), client_conn=client_conn)
+            elif action == "retry_bulk":
+                self._request_retry_bulk(
+                    request_id,
+                    group=request.get("group"),
+                    tag=request.get("tag"),
+                    client_conn=client_conn,
+                )
             else:
                 raise ValueError(f"unknown dispatcher request action: {action}")
         except Exception as exc:
@@ -1396,12 +1708,46 @@ class Dispatcher:
             return None, f"invalid gpu_count: {gpu_count}; must be >= 1"
         return gpu_count, None
 
+    def _capped_groups(self) -> set[str]:
+        limits = self.store.get_group_limits()
+        if not limits:
+            return set()
+        active_counts: dict[str, int] = {}
+        for alloc in self.allocations.values():
+            gid = alloc.task.get("group_id")
+            if gid:
+                active_counts[gid] = active_counts.get(gid, 0) + 1
+        return {
+            gid for gid, limit in limits.items()
+            if active_counts.get(gid, 0) >= limit
+        }
+
+    def _vram_feasibility_error(self, gpu_count: int, vram_mb: int | None) -> str | None:
+        if vram_mb is None or gpu_count <= 0 or not self.gpus:
+            return None
+        self._ensure_vram_totals()
+        # Only fail fast when every managed GPU has a known VRAM capacity.
+        if any(g.usable_vram_mb is None for g in self.gpus.values()):
+            return None
+        capable = [g for g in self.gpus.values() if (g.usable_vram_mb or 0) >= vram_mb]
+        if len(capable) < gpu_count:
+            max_usable = max((g.usable_vram_mb or 0) for g in self.gpus.values())
+            return (
+                f"requested VRAM ({format_vram_mb(vram_mb)} x {gpu_count} GPU"
+                f"{'' if gpu_count == 1 else 's'}) exceeds usable GPU VRAM "
+                f"(max usable {format_vram_mb(max_usable)})"
+            )
+        return None
+
     def _select_ready_task_and_gpus(self) -> tuple[dict, list[GPU]] | None:
         blocked_gpus = self._blocked_gpus_from_kills()
         drain_after = self.config.get("multi_gpu_drain_sec", 0.0)
+        vram_placement = self.config.get("vram_placement", "best-fit")
         while True:
+            capped_groups = self._capped_groups()
             ready_tasks = self.store.highest_ready_priority_tasks(
-                exclude_ids=set(self.allocations.keys())
+                exclude_ids=set(self.allocations.keys()),
+                exclude_groups=capped_groups,
             )
             if not ready_tasks:
                 return None
@@ -1423,11 +1769,21 @@ class Dispatcher:
                     failed_invalid = True
                     continue
 
+                vram_mb = task_vram_mb(task)
+                vram_err = self._vram_feasibility_error(gpu_count, vram_mb)
+                if vram_err:
+                    self._finalize_task(task["id"], returncode=-1, note=vram_err, event="failed")
+                    self.log.warning("Task %s failed before dispatch: %s.", task["id"], vram_err)
+                    failed_invalid = True
+                    continue
+
                 exclusive = task_requires_exclusive_gpus(task, gpu_count)
                 gpus = find_gpus_for_task(
                     self.gpus,
                     gpu_count,
                     exclusive=exclusive,
+                    vram_mb=vram_mb,
+                    vram_placement=vram_placement,
                     exclude=draining,
                     blocked_gpus=blocked_gpus,
                 )
@@ -1439,6 +1795,7 @@ class Dispatcher:
                     task,
                     gpu_count,
                     exclusive=exclusive,
+                    vram_mb=vram_mb,
                     gpus=self.gpus,
                     drain_after=drain_after,
                     draining=draining,
@@ -1495,7 +1852,11 @@ class Dispatcher:
                 assert len(slots) == len(gpu.slots)
             else:
                 slot = gpu.free_slot()
-                assert slot is not None
+                if slot is None:
+                    # VRAM bin-packing can pack more tasks onto a GPU than tasks_per_gpu.
+                    assert allocation.vram_mb is not None
+                    slot = Slot()
+                    gpu.slots.append(slot)
                 slots = [slot]
             for slot in slots:
                 slot.allocation = allocation
@@ -1552,6 +1913,12 @@ class Dispatcher:
         env["GPU_SCHEDULER_GPU_INDEX"] = first_gpu
         env["GPU_SCHEDULER_SCRIPT"] = script
         env["GPU_SCHEDULER_EXIT_CODE_FILE"] = str(exit_code_file)
+        if task.get("group_id"):
+            env["GPU_SCHEDULER_GROUP_ID"] = str(task["group_id"])
+        if task.get("name"):
+            env["GPU_SCHEDULER_TASK_NAME"] = str(task["name"])
+        if task_vram_mb(task) is not None:
+            env["GPU_SCHEDULER_VRAM_MB"] = str(task_vram_mb(task))
 
         launcher = (
             'bash "$GPU_SCHEDULER_SCRIPT"; '
@@ -1627,9 +1994,11 @@ class Dispatcher:
         if is_cpu_task(running_info):
             self.log.info("CPU: started task %s (PID %d, 0 GPUs requested).", task_id, proc.pid)
         else:
+            vram_val = task_vram_mb(running_info)
+            vram_note = f", vram={format_vram_mb(vram_val)}" if vram_val else ""
             self.log.info(
-                "GPU(s) %s: started task %s (PID %d, %d GPU%s requested).",
-                gpu_indices, task_id, proc.pid, gpu_count, "" if gpu_count == 1 else "s",
+                "GPU(s) %s: started task %s (PID %d, %d GPU%s requested%s).",
+                gpu_indices, task_id, proc.pid, gpu_count, "" if gpu_count == 1 else "s", vram_note,
             )
 
     def _check_running_tasks(self) -> None:
@@ -1790,6 +2159,7 @@ class Dispatcher:
             for proc, _deadline in self._dying_warmups:
                 if proc.poll() is None:
                     terminate_process_group(proc, signal.SIGKILL)
+            seen_bulk: set[int] = set()
             for kill in self.pending_kills:
                 if kill.client_conn is not None:
                     send_response(
@@ -1797,6 +2167,14 @@ class Dispatcher:
                         {"ok": False, "message": "dispatcher shutting down"},
                     )
                     kill.client_conn = None
+                if kill.bulk_group is not None and id(kill.bulk_group) not in seen_bulk:
+                    seen_bulk.add(id(kill.bulk_group))
+                    if kill.bulk_group.client_conn is not None:
+                        send_response(
+                            kill.bulk_group.client_conn,
+                            {"ok": False, "message": "dispatcher shutting down"},
+                        )
+                        kill.bulk_group.client_conn = None
             self._ipc.close()
             self._close_wakeup_pipe()
             self.store.close(checkpoint=True)

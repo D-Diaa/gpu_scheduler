@@ -13,6 +13,7 @@ from pathlib import Path
 # Fields preserved when a task is moved back to queue/ (requeue / retry / defer).
 QUEUE_TASK_KEYS = (
     "id",
+    "name",
     "script",
     "workdir",
     "env",
@@ -20,6 +21,7 @@ QUEUE_TASK_KEYS = (
     "enqueue_time",
     "depends_on",
     "gpu_count",
+    "vram_mb",
     "cpu",
     "exclusive",
     "timeout",
@@ -27,11 +29,16 @@ QUEUE_TASK_KEYS = (
     "attempt",
     "last_failure",
     "array_index",
+    "group_id",
+    "tags",
+    "max_running",
 )
 
 _BARE_NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])\s*", re.IGNORECASE)
 _DURATION_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+_VRAM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(mib|mb|m|gib|gb|g)?$", re.IGNORECASE)
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,128}$")
 
 
 def iso_now() -> str:
@@ -153,6 +160,78 @@ def task_gpu_count(task: dict) -> int:
         return 1
 
 
+def parse_vram_mb(text: str) -> int:
+    """Parse a VRAM spec like '12G', '12.5GiB', '8192M', or '16' (GiB) -> MiB."""
+    raw = str(text).strip()
+    if not raw:
+        raise ValueError("empty VRAM size")
+    match = _VRAM_RE.match(raw)
+    if not match:
+        raise ValueError(f"invalid VRAM size: {raw!r} (try 12G, 12.5GiB, 8192M)")
+    amount = float(match.group(1))
+    unit = (match.group(2) or "g").lower()
+    mib = int(round(amount)) if unit.startswith("m") else int(round(amount * 1024.0))
+    if mib <= 0:
+        raise ValueError(f"VRAM size must be > 0, got: {raw!r}")
+    return mib
+
+
+def format_vram_mb(mib: int | float) -> str:
+    """Format MiB into a concise human string ('12 GiB', '12.5 GiB', '512 MiB')."""
+    val = float(mib)
+    if val >= 1024:
+        gib = val / 1024.0
+        if abs(gib - round(gib)) < 0.05:
+            return f"{int(round(gib))} GiB"
+        return f"{gib:.1f} GiB"
+    return f"{int(round(val))} MiB"
+
+
+def task_vram_mb(task: dict) -> int | None:
+    """Return per-GPU VRAM requirement in MiB, or None if unset."""
+    if is_cpu_task(task):
+        return None
+    raw = task.get("vram_mb")
+    if raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def parse_tags(entries: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Normalize repeatable / comma-separated --tag arguments into sorted unique tags."""
+    if not entries:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        for raw in str(entry).split(","):
+            tag = raw.strip()
+            if not tag:
+                continue
+            if not _SAFE_LABEL_RE.match(tag):
+                raise ValueError(
+                    f"invalid tag {tag!r}: use letters, digits, or . _ : @ / + = - (1-128 chars)"
+                )
+            if tag not in seen:
+                seen.add(tag)
+                out.append(tag)
+    return sorted(out)
+
+
+def validate_group_id(group_id: str) -> str:
+    """Validate and normalize a group identifier."""
+    gid = str(group_id).strip()
+    if not gid or not _SAFE_LABEL_RE.match(gid):
+        raise ValueError(
+            f"invalid group ID {group_id!r}: use letters, digits, or . _ : @ / + = - (1-128 chars)"
+        )
+    return gid
+
+
 def task_requires_exclusive_gpus(task: dict, gpu_count: int | None = None) -> bool:
     """Whether a GPU task must reserve every slot on its assigned GPU(s)."""
     if is_cpu_task(task):
@@ -170,15 +249,17 @@ def task_gpu_label(task: dict, *, pending: bool = False) -> str:
     if is_cpu_task(task):
         return "CPU"
     indices = task_gpu_indices(task)
+    vram = task_vram_mb(task)
+    vram_s = f" {format_vram_mb(vram)}" if vram else ""
     excl = " excl" if task.get("exclusive") is True and len(indices) <= 1 else ""
     if indices:
         joined = ",".join(str(idx) for idx in indices)
-        return ("GPUs " if len(indices) > 1 else "GPU ") + joined + excl
+        return ("GPUs " if len(indices) > 1 else "GPU ") + joined + excl + vram_s
     count = task_gpu_count(task)
     if pending:
         excl_pending = " excl" if task.get("exclusive") is True and count == 1 else ""
-        return f"{count} GPU{'s' if count != 1 else ''}{excl_pending}"
-    return "GPU ?"
+        return f"{count} GPU{'s' if count != 1 else ''}{excl_pending}{vram_s}"
+    return "GPU ?" + vram_s
 
 
 def task_slot_usage(task: dict, tasks_per_gpu: int) -> int:
@@ -209,6 +290,9 @@ def slots_by_gpu(tasks: list[dict], tasks_per_gpu: int) -> dict[int, int]:
 
 
 def task_name(task: dict) -> str:
+    custom = task.get("name")
+    if isinstance(custom, str) and custom.strip():
+        return custom.strip()
     name = Path(str(task.get("script", "?"))).name
     if "array_index" in task and task["array_index"] is not None:
         name += f"[{task['array_index']}]"
@@ -246,7 +330,8 @@ def task_resources_label(task: dict) -> str:
     parts = []
     peak = metrics.get("peak_mem_mib")
     if isinstance(peak, (int, float)):
-        parts.append(f"peak GPU mem {peak / 1024:.1f} GiB")
+        src = " proc" if metrics.get("mem_source") == "process" else ""
+        parts.append(f"peak GPU mem {peak / 1024:.1f} GiB{src}")
     util = metrics.get("avg_util")
     if isinstance(util, (int, float)):
         parts.append(f"avg util {util:.0f}%")
@@ -311,4 +396,14 @@ def validate_task_for_launch(task: dict) -> str | None:
                 return f"invalid environment variable name: {k!r}"
             if not isinstance(v, str) or "\x00" in v:
                 return f"invalid environment variable value for {k!r}"
+    raw_vram = task.get("vram_mb")
+    if raw_vram is not None:
+        if is_cpu_task(task):
+            return "vram_mb cannot be set on a CPU task"
+        try:
+            vram_val = int(raw_vram)
+        except (TypeError, ValueError):
+            return f"invalid vram_mb: {raw_vram!r}"
+        if vram_val <= 0:
+            return f"invalid vram_mb: {vram_val}; must be > 0"
     return None
