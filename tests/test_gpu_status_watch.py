@@ -74,7 +74,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         }
         (self.sched / "config.json").write_text(json.dumps(cfg) + "\n")
 
-    def write_task(self, state: str, task_id: str, **fields):
+    def write_json_task(self, state: str, task_id: str, **fields):
         task = {
             "id": task_id,
             "script": f"/work/{task_id}.sh",
@@ -83,6 +83,18 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
             **fields,
         }
         (self.sched / state / f"{task_id}.json").write_text(json.dumps(task) + "\n")
+
+    def write_task(self, state: str, task_id: str, **fields):
+        task = {
+            "id": task_id,
+            "script": f"/work/{task_id}.sh",
+            "workdir": "/work",
+            "env": {},
+            "_state": state,
+            **fields,
+        }
+        with self.status._common_mod.open_store(auto_migrate=False) as store:
+            store.enqueue_tasks([task])
 
     def test_parse_nvidia_smi_gpu_metrics(self):
         parsed = self.status._parse_nvidia_smi_gpu_metrics(
@@ -279,7 +291,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
     def test_recent_history_loader_only_parses_a_bounded_candidate_window(self):
         base_mtime_ns = 1_800_000_000_000_000_000
         for index in range(100):
-            self.write_task(
+            self.write_json_task(
                 "done",
                 f"done_{index:03d}",
                 end_time=f"2026-06-06T00:{index // 60:02d}:{index % 60:02d}+00:00",
@@ -644,7 +656,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         self.assertIn("try 2/5", queue_row["text"])
 
     def test_task_cache_serves_unchanged_files_and_detects_changes(self):
-        self.write_task("queue", "cached_one", priority=1, enqueue_time="2026-06-06T00:00:00+00:00")
+        self.write_json_task("queue", "cached_one", priority=1, enqueue_time="2026-06-06T00:00:00+00:00")
         first = self.status._TASK_CACHE.list_tasks(self.sched / "queue")
         self.assertEqual(first[0]["priority"], 1)
 
@@ -653,7 +665,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         again = self.status._TASK_CACHE.list_tasks(self.sched / "queue")
         self.assertEqual(again[0]["priority"], 1)
 
-        self.write_task("queue", "cached_one", priority=-3, enqueue_time="2026-06-06T00:00:00+00:00")
+        self.write_json_task("queue", "cached_one", priority=-3, enqueue_time="2026-06-06T00:00:00+00:00")
         changed = self.status._TASK_CACHE.list_tasks(self.sched / "queue")
         self.assertEqual(changed[0]["priority"], -3)
 
@@ -677,10 +689,10 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         state.selected_task_id = "failed_retry"
 
         self.assertTrue(self.status._watch_retry_selected(state))
-        self.assertFalse((self.sched / "failed" / "failed_retry.json").exists())
-        queued_path = self.sched / "queue" / "failed_retry.json"
-        self.assertTrue(queued_path.exists())
-        queued = json.loads(queued_path.read_text())
+        with self.status._common_mod.open_store(auto_migrate=False) as store:
+            queued = store.get_task("failed_retry")
+        self.assertIsNotNone(queued)
+        self.assertEqual(queued["_state"], "queue")
         self.assertEqual(queued["priority"], 3)
         self.assertEqual(queued["env"], {"MODE": "train"})
         self.assertNotIn("returncode", queued)
@@ -690,7 +702,8 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         state.snapshot = self.status._load_status_snapshot(done_limit=None, failed_limit=None)
         state.selected_task_id = "failed_retry"
         self.assertTrue(self.status._watch_change_priority_selected(state, -4))
-        queued = json.loads(queued_path.read_text())
+        with self.status._common_mod.open_store(auto_migrate=False) as store:
+            queued = store.get_task("failed_retry")
         self.assertEqual(queued["priority"], -4)
 
 

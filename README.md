@@ -3,12 +3,14 @@
 `gpu-scheduler` is a user-space GPU job scheduler for a single Unix user on a
 multi-GPU machine. It keeps configured GPUs warm when idle, runs queued Bash
 scripts with `CUDA_VISIBLE_DEVICES` pinned to assigned GPU(s), and records task
-state in simple JSON files under `~/.gpu-scheduler`.
+state, per-attempt history, and lifecycle events in a local SQLite (WAL)
+database under `~/.gpu-scheduler/state.db`.
 
-The scheduler is intentionally small: no database, no root service, no cluster
-manager. It is useful when you have a workstation or shared box where you want
-FIFO GPU job dispatch, predictable GPU assignment, task logs, lightweight
-dependencies, and safe recovery across dispatcher restarts.
+The scheduler is intentionally small: zero third-party daemon dependencies, no
+root service, no cluster manager. It is useful when you have a workstation or
+shared box where you want FIFO GPU job dispatch, predictable GPU assignment,
+task logs, lightweight dependencies, and safe recovery across dispatcher
+restarts.
 
 ## Features
 
@@ -148,12 +150,16 @@ gpu-scheduler init --gpus 0,1 --ready-free-frac 0.85 --ready-timeout 45
 gpu-scheduler init --gpus 0,1 --no-warmup
 gpu-scheduler init --gpus 0,1 --metrics-interval 10 # GPU telemetry sampling (0 disables)
 gpu-scheduler init --gpus 0,1 --drain-after 5m      # whole-GPU anti-starvation ('off' disables)
+gpu-scheduler init --gpus 0,1 --db-path /local/ssd/gpu_sched.db  # custom state.db path (e.g. if $HOME is NFS)
 
 gpu-scheduler start
 gpu-scheduler start --foreground
 gpu-scheduler stop
 gpu-scheduler restart
 gpu-scheduler status
+gpu-scheduler inspect <task_id>         # metadata, per-attempt history, and event log
+gpu-scheduler inspect <task_id> --json  # machine-readable task history
+gpu-scheduler migrate --dry-run         # preview v1 JSON -> v2 SQLite migration
 
 gpu-scheduler logs
 gpu-scheduler logs <task_id>
@@ -179,6 +185,15 @@ gpu-scheduler gc --days 7 --dry-run   # preview what a 7-day prune would remove
 gpu-scheduler nuke
 gpu-scheduler nuke --yes
 ```
+
+`inspect` prints full task metadata, dependencies, a per-attempt execution
+table (GPU assignment, duration, return code, peak VRAM, average utilization),
+and a chronological lifecycle event timeline (`enqueued`, `started`,
+`auto_retried`, `deferred`, `killed`, `done`, etc.).
+
+`migrate` imports legacy v1 JSON directories (`queue/`, `running/`, `done/`,
+`failed/`) into `state.db` and archives them to `legacy-json-backup/`. This
+also runs automatically on first v2 access when legacy JSON state is present.
 
 `retry` moves a task from `failed/` back to `queue/` with the same script,
 workdir, environment, priority, `array_index`, and dependencies. Runtime fields
@@ -313,7 +328,9 @@ gpu-status
 gpu-status --watch
 gpu-status --queue
 gpu-status --done 20 --failed 20
-gpu-status --json
+gpu-status --state failed --script train.sh --since 24h
+gpu-status --json          # done/failed bounded to 100 most recent (+ exact counts)
+gpu-status --json --all    # full un-truncated history
 ```
 
 `gpu-status --watch` opens a persistent terminal UI. It shows compute and memory
@@ -330,13 +347,13 @@ Enter or Space to tail the selected task log, Enter or Space again to return,
 `x` to kill a selected queued or running task, `p` to edit a selected queued
 task's priority, `P` to toggle pause/resume dispatching, and `q` or Esc to
 quit. Queue rows waiting on dependencies are highlighted; other queued rows are
-left neutral. The log view shows the scheduler-provided environment,
-task-specific env vars, timeout, and retry attempt count. Snapshot loading and
-task actions run on background threads so cursor movement stays instant. The
-bounded view parses only a small recent-history window; expanding a completed
-or failed section loads its full history in the background.
+left neutral. The log view supports `Up`/`Down`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End`
+scrolling and shows scheduler-provided environment, task-specific env vars,
+timeout, and retry attempt count.
 
-The JSON output is intended for scripting.
+The JSON output is intended for scripting; `done` and `failed` are bounded to
+the 100 most recent records by default (with exact totals under `counts`), or
+pass `--all` / `--done N` / `--failed N`.
 
 ## Runtime Environment
 
@@ -373,7 +390,8 @@ The config lives at `~/.gpu-scheduler/config.json`:
   "gpu_ready_free_frac": 0.9,
   "gpu_ready_timeout": 30.0,
   "metrics_interval": 10.0,
-  "multi_gpu_drain_sec": 600.0
+  "multi_gpu_drain_sec": 600.0,
+  "db_path": null
 }
 ```
 
@@ -388,8 +406,9 @@ Fields:
 | `tasks_per_gpu` | Number of concurrent task slots per GPU |
 | `gpu_ready_free_frac` | Required free VRAM fraction before first task on an idle GPU; `0` disables |
 | `gpu_ready_timeout` | Max seconds to wait for free VRAM before deferring dispatch |
-| `metrics_interval` | Seconds between `nvidia-smi` telemetry samples recorded into `done/`/`failed/`; `0` disables |
+| `metrics_interval` | Seconds between `nvidia-smi` telemetry samples recorded on completed tasks; `0` disables |
 | `multi_gpu_drain_sec` | Seconds a blocked whole-GPU task waits before GPUs are drained for it; `0` disables anti-starvation draining |
+| `db_path` | Optional path override for `state.db` (overridden by `$GPU_SCHEDULER_DB`; useful when `$HOME` is on NFS) |
 
 `gpu-scheduler add-gpu`, `gpu-scheduler kill-gpu`, and `SIGHUP` reload the live
 dispatcher configuration. Increasing `tasks_per_gpu` takes effect immediately;
@@ -404,14 +423,11 @@ when set):
 ```text
 ~/.gpu-scheduler/
 ├── config.json
+├── state.db                ← SQLite (WAL) tasks, deps, attempts, and events
 ├── dispatcher.log
 ├── dispatcher.pid
 ├── dispatcher.lock
 ├── dispatcher.sock
-├── queue/
-├── running/
-├── done/
-├── failed/
 ├── logs/
 ├── exit-codes/
 ├── requests/
@@ -419,12 +435,11 @@ when set):
 └── lib/
 ```
 
-Task state files are JSON documents named `<task_id>.json`.
-
-- `queue/`: pending tasks
-- `running/`: tasks believed to be running
-- `done/`: tasks that exited with return code `0`
-- `failed/`: tasks that exited nonzero or were failed by scheduler policy
+- `state.db`: transactional SQLite database storing `tasks`, `task_deps`,
+  `task_attempts`, and `task_events`. Uses WAL mode on local filesystems and
+  automatically falls back to rollback journal (`DELETE`) mode with a warning
+  if hosted on a network filesystem (NFS/CIFS/9p). Legacy v1 JSON directories
+  are automatically migrated on first run and archived to `legacy-json-backup/`.
 - `logs/`: per-task stdout/stderr logs
 - `exit-codes/`: restart-recovery sidecars written by task launch wrappers
 - `dispatcher.sock`: owner-only Unix domain socket for live CLI control actions

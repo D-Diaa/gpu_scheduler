@@ -1,65 +1,50 @@
 #!/usr/bin/env python3
 """
-gpu-scheduler — manage the GPU scheduler daemon.
+gpu-scheduler — manage the GPU scheduler daemon (SQLite v2).
 
 Commands
 --------
-  init   --gpus 0,1,2  [--warmup-gb N] [--poll N] [--metrics-interval N]
+  init   --gpus 0,1,2  [--warmup-gb N] [--poll N] [--metrics-interval N] [--db-path PATH]
       Create ~/.gpu-scheduler/ and write config.json.
 
   start  [--foreground]
       Start the dispatcher daemon (background by default).
 
-  stop
-      Send SIGTERM to the running dispatcher.
-
-  restart
-      stop + start.
+  stop / restart
+      Stop or restart the running dispatcher.
 
   status
       Short summary: dispatcher state, GPU states, queue depth.
 
-  pause / resume
-      Pause or resume dispatching of queued tasks.  Running tasks and
-      warmup are unaffected; the queue simply stops draining.
+  inspect  TASK_ID [--json]
+      Show full task metadata, per-attempt execution history, and lifecycle events.
 
-  logs   [TASK_ID] [-f]
+  migrate  [--dry-run]
+      Import legacy v1 JSON state directories into SQLite state.db.
+
+  pause / resume
+      Pause or resume dispatching of queued tasks.
+
+  logs   [TASK_ID] [-f] [-n N]
       Print the dispatcher log, or a task's stdout/stderr log.
-      -f follows the log (like tail -f).
 
   clear-queue
       Delete all pending tasks from the queue.
 
-  retry  TASK_ID
-      Move a failed task back to the queue with the same run parameters.
+  retry / defer / preempt / kill / priority
+      Task lifecycle actions.
 
-  defer  TASK_ID
-      Kill a running task and put it back in the queue.
-
-  kill  TASK_ID
-      Kill a queued/running task and move it to failed without a return code.
-
-  priority  TASK_ID  PRIORITY
-      Change the priority of a queued task.
-
-  kill-gpu  GPU_INDEX
-      Kill any running task on that GPU (re-enqueuing it) and remove the
-      GPU from the managed list.
-
-  add-gpu  GPU_INDEX
-      Add a GPU to the managed list.
+  kill-gpu / add-gpu
+      Manage the live GPU pool.
 
   stats  [--days N] [--json]
-      Usage statistics from done/failed history: success rate, GPU-hours,
-      queue-wait/runtime distributions, per-GPU and per-script breakdowns.
+      SQL-accelerated usage statistics from task history.
 
   gc  [--days N] [--dry-run]
-      Prune done/failed records older than N days (default 30) plus their
-      logs, orphaned logs, and stale temp files.
+      Prune done/failed records older than N days plus their logs and orphans.
 
   wait  TASK_ID [TASK_ID ...] [--timeout DUR]
-      Block until the given tasks finish. Exit 0 only if all succeeded,
-      1 if any failed, 124 on timeout.
+      Block until the given tasks finish.
 
   nuke  [--yes]
       Kill all running tasks, clear the queue, and stop the dispatcher.
@@ -69,11 +54,9 @@ import argparse
 import json
 import os
 import signal
-import statistics
 import subprocess
 import sys
 import time
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -92,60 +75,48 @@ from common import (
     DEFAULT_CONFIG,
     DISPATCHER_LOG,
     DISPATCHER_STOP_TIMEOUT,
-    DONE_DIR,
     EXIT_CODES_DIR,
-    FAILED_DIR,
     GREEN,
     GREY,
     LIB_DIR,
     LOGS_DIR,
     PAUSED_FILE,
     PID_FILE,
-    QUEUE_DIR,
     RED,
     REQUEST_RESULTS_DIR,
     REQUESTS_DIR,
-    RUNNING_DIR,
     SCHEDULER_HOME,
     SOCKET_FILE,
     YELLOW,
-    TaskDirCache,
     __version__,
     cleanup_exit_code,
     colour,
     die,
     dispatcher_action,
     ensure_state_dirs,
-    failed_without_returncode_record,
     format_duration,
-    is_cpu_task,
+    get_db_path,
     is_dispatcher_running,
     is_paused,
     kill_process_tree,
     kill_task_direct,
-    list_tasks,
     load_config,
+    migrate_v1_json_to_sqlite,
+    open_store,
     parse_duration,
     parse_iso,
     pid_matches_cmdline,
     preempt_running_task_direct,
-    probe_task_state,
     read_dispatcher_pid,
-    read_task,
-    resolve_task_id_prefix,
     retry_failed_task,
     save_config,
     set_paused,
     set_queued_task_priority,
     signal_dispatcher,
-    sorted_queue,
     task_gpu_indices,
     task_gpu_label,
-    task_ids_in_all_state_dirs,
-    task_to_queue_record,
     validate_config,
     warmup_summary,
-    write_task,
 )
 
 
@@ -181,6 +152,8 @@ def cmd_init(args) -> None:
         cfg["gpu_ready_timeout"] = float(args.ready_timeout)
     if args.metrics_interval is not None:
         cfg["metrics_interval"] = float(args.metrics_interval)
+    if args.db_path is not None:
+        cfg["db_path"] = args.db_path
     if args.drain_after is not None:
         try:
             cfg["multi_gpu_drain_sec"] = (
@@ -194,7 +167,11 @@ def cmd_init(args) -> None:
     except ValueError as exc:
         die(str(exc))
 
+    with open_store(cfg=cfg) as store:
+        db_info = f"{store.db_path} ({store.journal_mode})"
+
     print(colour("✓", GREEN, BOLD), f"Initialised {SCHEDULER_HOME}/ with GPU indices: {gpu_indices}")
+    print(f"  state_db:         {db_info}")
     print(f"  warmup:           {warmup_summary(cfg)}")
     print(f"  poll_interval:    {cfg['poll_interval']}s")
     print(f"  tasks_per_gpu:    {cfg['tasks_per_gpu']}")
@@ -240,8 +217,6 @@ def cmd_start(args) -> None:
     if not dispatcher_script.exists():
         die(f"Library not installed: {dispatcher_script}\nRun install.sh first.")
 
-    # Clear any stale pidfile left behind by a previous crash so the startup
-    # wait loop below only observes the new daemon's PID.
     PID_FILE.unlink(missing_ok=True)
 
     if args.foreground:
@@ -282,7 +257,7 @@ def cmd_start(args) -> None:
         sys.exit(1)
 
 
-# ── stop ──────────────────────────────────────────────────────────────────────
+# ── stop / restart ────────────────────────────────────────────────────────────
 
 def _configured_stop_timeout() -> float:
     try:
@@ -337,8 +312,6 @@ def cmd_stop(args) -> None:
         sys.exit(1)
 
 
-# ── restart ───────────────────────────────────────────────────────────────────
-
 def cmd_restart(args) -> None:
     cmd_stop(args)
     cmd_start(args)
@@ -368,17 +341,17 @@ def cmd_status(args) -> None:
         print(colour(f"  invalid config: {exc}", RED))
         return
 
-    cache = TaskDirCache()
-    queue = sorted_queue(cache.list_tasks(QUEUE_DIR))
-    running = cache.list_tasks(RUNNING_DIR)
-    _done_recent, n_done, _ = cache.list_recent_tasks(DONE_DIR, 0)
-    recent_failed, n_failed, _ = cache.list_recent_tasks(FAILED_DIR, 5)
+    with open_store(cfg=cfg) as store:
+        counts = store.count_by_state()
+        queue = store.list_tasks("queue")
+        running = store.list_tasks("running")
+        recent_failed = store.list_tasks("failed", limit=5)
 
     print()
-    print(f"  {'Queued:':<12}{len(queue)}")
-    print(f"  {'Running:':<12}{len(running)}")
-    print(f"  {'Done:':<12}{n_done}")
-    print(f"  {'Failed:':<12}{n_failed}")
+    print(f"  {'Queued:':<12}{counts['queue']}")
+    print(f"  {'Running:':<12}{counts['running']}")
+    print(f"  {'Done:':<12}{counts['done']}")
+    print(f"  {'Failed:':<12}{counts['failed']}")
 
     if queue:
         print()
@@ -396,16 +369,116 @@ def cmd_status(args) -> None:
     if recent_failed:
         print()
         print(colour("  Failed tasks:", BOLD))
-        # Display oldest->newest among the 5 most recent failures.
         for t in reversed(recent_failed):
             rc = t.get("returncode", "-")
             print(f"    {colour(t['id'], RED)}  rc={rc}  {t.get('script', '?')}")
 
 
+# ── inspect ───────────────────────────────────────────────────────────────────
+
+def cmd_inspect(args) -> None:
+    """Show full task metadata, attempt history, and lifecycle events."""
+    with open_store() as store:
+        try:
+            task_id = store.resolve_task_id_prefix(args.task_id)
+        except (LookupError, ValueError) as exc:
+            die(str(exc))
+        result = store.get_task_history(task_id)
+        if result is None:
+            die(f"task not found: {task_id}")
+        task, attempts, events = result
+
+    state = task.pop("_state", "?")
+    if args.json:
+        print(json.dumps({
+            "state": state,
+            "task": task,
+            "attempts": attempts,
+            "events": events,
+        }, indent=2))
+        return
+
+    state_col = {"running": GREEN, "queue": YELLOW, "done": CYAN, "failed": RED}.get(state, GREY)
+    print(colour(f"Task {task['id']}", BOLD), f" [{colour(state, state_col, BOLD)}]")
+    print(f"  Script      : {task.get('script', '?')}")
+    print(f"  Workdir     : {task.get('workdir', '?')}")
+    print(f"  Resources   : {task_gpu_label(task, pending=(state == 'queue'))}  priority={task.get('priority', 0)}")
+    print(f"  Enqueued    : {task.get('enqueue_time', '-')}")
+    if task.get("start_time"):
+        print(f"  Started     : {task['start_time']}")
+    if task.get("end_time"):
+        print(f"  Ended       : {task['end_time']}")
+    if "returncode" in task:
+        print(f"  Return code : {task['returncode']}")
+    if task.get("failure_note"):
+        print(f"  Note        : {task['failure_note']}")
+    if task.get("depends_on"):
+        print(f"  Depends on  : {', '.join(task['depends_on'])}")
+    if task.get("timeout"):
+        print(f"  Timeout     : {format_duration(task['timeout'])}")
+    if task.get("max_retries"):
+        print(f"  Retries     : {task.get('attempt', 0)}/{task['max_retries']}")
+    if "array_index" in task:
+        print(f"  Array index : {task['array_index']}")
+    if task.get("env"):
+        pairs = "  ".join(f"{k}={v}" for k, v in sorted(task["env"].items()))
+        print(f"  Env         : {pairs}")
+    print(f"  Log         : {LOGS_DIR / (task['id'] + '.log')}")
+
+    if attempts:
+        print()
+        print(colour(f"  Attempts ({len(attempts)}):", BOLD))
+        for a in attempts:
+            start_dt = parse_iso(a.get("start_time"))
+            end_dt = parse_iso(a.get("end_time"))
+            dur = format_duration((end_dt - start_dt).total_seconds()) if (start_dt and end_dt) else "running"
+            gpus = ",".join(map(str, a.get("gpu_indices") or [])) or "CPU"
+            rc = a.get("returncode", "-")
+            extras = []
+            metrics = a.get("gpu_metrics") or {}
+            if "peak_mem_mib" in metrics:
+                extras.append(f"peak {metrics['peak_mem_mib'] / 1024:.1f} GiB")
+            if "avg_util" in metrics:
+                extras.append(f"util {metrics['avg_util']:.0f}%")
+            if a.get("failure_note"):
+                extras.append(a["failure_note"])
+            suffix = f"  ({'; '.join(extras)})" if extras else ""
+            print(f"    #{a['attempt_num']}  gpus={gpus}  rc={rc}  dur={dur}  start={a['start_time']}{suffix}")
+
+    if events:
+        print()
+        print(colour(f"  Events ({len(events)}):", BOLD))
+        for ev in events:
+            detail = ev.get("detail") or {}
+            d_str = "  " + " ".join(f"{k}={v}" for k, v in detail.items()) if detail else ""
+            print(f"    {ev['ts']}  {ev['event']:<18}{d_str}")
+
+
+# ── migrate ───────────────────────────────────────────────────────────────────
+
+def cmd_migrate(args) -> None:
+    """Import legacy v1 JSON directories into SQLite state.db."""
+    db_path = get_db_path()
+    summary = migrate_v1_json_to_sqlite(SCHEDULER_HOME, db_path, dry_run=args.dry_run)
+    if summary.get("already_migrated"):
+        print(colour("·", GREY), f"No legacy v1 JSON state directories found; using {db_path}.")
+        return
+    verb = "Would migrate" if args.dry_run else "Migrated"
+    print(
+        colour("✓", GREEN),
+        f"{verb} {summary['migrated']} task(s) into {db_path} "
+        f"(skipped {summary['skipped']} malformed).",
+    )
+    if summary.get("by_state"):
+        parts = ", ".join(f"{k}={v}" for k, v in summary["by_state"].items())
+        print(f"  Breakdown: {parts}")
+    if summary.get("backup_dir"):
+        print(f"  Backup:    {summary['backup_dir']}")
+
+
 # ── logs ──────────────────────────────────────────────────────────────────────
 
 def _stream_file(path: Path) -> None:
-    """Copy a file to stdout in chunks (don't slurp multi-GB logs into RAM)."""
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(1 << 20)
@@ -416,7 +489,6 @@ def _stream_file(path: Path) -> None:
 
 
 def _tail_lines(path: Path, n: int) -> tuple[list[str], int]:
-    """Last n lines of a file (reading only its tail) and the offset they end at."""
     with open(path, "rb") as fh:
         fh.seek(0, os.SEEK_END)
         end = size = fh.tell()
@@ -435,7 +507,6 @@ def _tail_lines(path: Path, n: int) -> tuple[list[str], int]:
 
 
 def _follow_file(path: Path, offset: int | None = None) -> None:
-    """tail -f: print appended data until interrupted, handling log truncation."""
     with open(path, "rb") as fh:
         if offset is None:
             fh.seek(0, os.SEEK_END)
@@ -449,7 +520,6 @@ def _follow_file(path: Path, offset: int | None = None) -> None:
                 except OSError:
                     cur_size = pos
                 if cur_size < pos:
-                    # File was truncated (e.g. task restarted); rewind.
                     fh.seek(0)
                     pos = 0
                 chunk = fh.read()
@@ -540,20 +610,14 @@ def cmd_clear_queue(args) -> None:
         if not result.get("ok"):
             die(result.get("message", "clear-queue failed"))
         n = int(result.get("count", 0))
-        if n == 0:
-            print(colour("·", GREY), "Queue is already empty.")
-        else:
-            print(colour("✓", GREEN), f"Cleared {n} queued task{'s' if n != 1 else ''}.")
-        return
+    else:
+        with open_store() as store:
+            n = store.clear_queue()
 
-    queue_files = [p for p in QUEUE_DIR.glob("*.json") if not p.name.startswith(".")] if QUEUE_DIR.exists() else []
-    if not queue_files:
+    if n == 0:
         print(colour("·", GREY), "Queue is already empty.")
-        return
-    for f in queue_files:
-        f.unlink(missing_ok=True)
-    n = len(queue_files)
-    print(colour("✓", GREEN), f"Cleared {n} queued task{'s' if n != 1 else ''}.")
+    else:
+        print(colour("✓", GREEN), f"Cleared {n} queued task{'s' if n != 1 else ''}.")
 
 
 # ── task actions ──────────────────────────────────────────────────────────────
@@ -640,7 +704,7 @@ def cmd_priority(args) -> None:
           f"Priority changed for {colour(task_id, CYAN)}: {old_priority} -> {new_priority}.")
 
 
-# ── kill-gpu ──────────────────────────────────────────────────────────────────
+# ── kill-gpu / add-gpu ────────────────────────────────────────────────────────
 
 def cmd_kill_gpu(args) -> None:
     try:
@@ -666,25 +730,29 @@ def cmd_kill_gpu(args) -> None:
                   "Signalled dispatcher to release GPU and re-enqueue any running task.")
             return
         except ProcessLookupError:
-            pass  # fall through to offline handling
+            pass
 
-    running_tasks = list_tasks(RUNNING_DIR)
-    matching = [t for t in running_tasks if args.gpu in task_gpu_indices(t)]
-    for task in matching:
-        pid = task.get("pid")
-        if pid:
-            kill_process_tree(int(pid), term_timeout=6.0, expected_starttime=task.get("pid_starttime"))
-        requeue = task_to_queue_record(task)
-        write_task(QUEUE_DIR, requeue)
-        task["_path"].unlink(missing_ok=True)
-        cleanup_exit_code(task["id"])
-        print(colour("✓", GREEN),
-              f"Re-enqueued task {colour(task['id'], CYAN)} from {task_gpu_label(task)}.")
+    with open_store(cfg=cfg) as store:
+        running_tasks = store.list_tasks("running")
+        matching = [t for t in running_tasks if args.gpu in task_gpu_indices(t)]
+        for task in matching:
+            pid = task.get("pid")
+            if pid:
+                kill_process_tree(int(pid), term_timeout=6.0, expected_starttime=task.get("pid_starttime"))
+            store.requeue_task(
+                task["id"],
+                fresh_enqueue_time=False,
+                event="gpu_removed",
+                detail={"gpu": args.gpu},
+                close_open_attempt=True,
+                attempt_note=f"GPU {args.gpu} removed (dispatcher stopped)",
+            )
+            cleanup_exit_code(task["id"])
+            print(colour("✓", GREEN),
+                  f"Re-enqueued task {colour(task['id'], CYAN)} from {task_gpu_label(task)}.")
     if not matching:
         print(colour("·", GREY), f"No running task found on GPU {args.gpu}.")
 
-
-# ── add-gpu ───────────────────────────────────────────────────────────────────
 
 def cmd_add_gpu(args) -> None:
     try:
@@ -754,36 +822,31 @@ def cmd_nuke(args) -> None:
             print(colour("Aborted.", GREY))
             return
 
-    # 1. Stop dispatcher first so it can't race us on running/ files.
     if not _stop_dispatcher(force=True, timeout=10.0):
-        die("Could not stop dispatcher; refusing to race running task files.")
+        die("Could not stop dispatcher; refusing to race running tasks.")
 
-    # Clean up any warmups that survived a forced SIGKILL of the dispatcher.
     _kill_all_warmup_pidfiles()
 
-    # 2. Kill any remaining task processes and move them to failed/.
-    running_tasks = list_tasks(RUNNING_DIR)
-    for task in running_tasks:
-        pid     = task.get("pid")
-        task_id = task["id"]
-        gpu_label = task_gpu_label(task)
-        if pid:
-            kill_process_tree(int(pid), term_timeout=6.0, expected_starttime=task.get("pid_starttime"))
-        print(colour("✓", GREEN),
-              f"Terminated task {colour(task_id, CYAN)} (PID {pid}) on {gpu_label}.")
-        result = failed_without_returncode_record(task, note="killed via gpu-scheduler nuke")
-        write_task(FAILED_DIR, result)
-        task["_path"].unlink(missing_ok=True)
-        cleanup_exit_code(task_id)
+    with open_store() as store:
+        for task in store.list_tasks("running"):
+            pid = task.get("pid")
+            task_id = task["id"]
+            gpu_label = task_gpu_label(task)
+            if pid:
+                kill_process_tree(int(pid), term_timeout=6.0, expected_starttime=task.get("pid_starttime"))
+            print(colour("✓", GREEN),
+                  f"Terminated task {colour(task_id, CYAN)} (PID {pid}) on {gpu_label}.")
+            store.finalize_task(
+                task_id,
+                returncode=None,
+                note="killed via gpu-scheduler nuke",
+                event="killed",
+            )
+            cleanup_exit_code(task_id)
 
-    # 3. Clear queue, pending requests, socket, and paused flag.
-    queue_files = [p for p in QUEUE_DIR.glob("*.json") if not p.name.startswith(".")] if QUEUE_DIR.exists() else []
-    for f in queue_files:
-        f.unlink(missing_ok=True)
-    if queue_files:
-        n = len(queue_files)
-        print(colour("✓", GREEN),
-              f"Cleared {n} queued task{'s' if n != 1 else ''}.")
+        n = store.clear_queue()
+        if n:
+            print(colour("✓", GREEN), f"Cleared {n} queued task{'s' if n != 1 else ''}.")
 
     for directory in (REQUESTS_DIR, REQUEST_RESULTS_DIR):
         if directory.exists():
@@ -797,137 +860,9 @@ def cmd_nuke(args) -> None:
 
 # ── stats ─────────────────────────────────────────────────────────────────────
 
-def _stats_gpu_count(task: dict) -> int:
-    if is_cpu_task(task):
-        return 0
-    indices = task_gpu_indices(task)
-    if indices:
-        return len(indices)
-    try:
-        return max(1, int(task.get("gpu_count", 1) or 1))
-    except (TypeError, ValueError):
-        return 1
-
-
 def collect_stats(days: float) -> dict:
-    """Aggregate done/ + failed/ history from the last `days` days."""
-    now = datetime.now(tz=timezone.utc)
-    cutoff = now - timedelta(days=days)
-
-    n_done = n_failed = n_killed = 0
-    waits: list[float] = []
-    runtimes: list[float] = []
-    gpu_hours_total = 0.0
-    util_weighted = 0.0
-    util_weight_total = 0.0
-    util_tasks = 0
-    per_gpu: dict[int, dict] = defaultdict(lambda: {"hours": 0.0, "tasks": 0})
-    per_day: dict[str, float] = defaultdict(float)
-    per_script: dict[str, dict] = defaultdict(
-        lambda: {"runs": 0, "failures": 0, "gpu_hours": 0.0,
-                 "runtimes": [], "peak_mem_mib": None}
-    )
-
-    for state, tasks in (("done", list_tasks(DONE_DIR)), ("failed", list_tasks(FAILED_DIR))):
-        for task in tasks:
-            end = parse_iso(task.get("end_time"))
-            if end is None or end < cutoff:
-                continue
-            if state == "done":
-                n_done += 1
-            elif "returncode" in task:
-                n_failed += 1
-            else:
-                n_killed += 1
-
-            start = parse_iso(task.get("start_time"))
-            enqueue = parse_iso(task.get("enqueue_time"))
-            runtime = (end - start).total_seconds() if start else None
-            if runtime is not None and runtime >= 0:
-                runtimes.append(runtime)
-            else:
-                runtime = None
-            if start and enqueue:
-                wait = (start - enqueue).total_seconds()
-                if wait >= 0:
-                    waits.append(wait)
-
-            gpu_count = _stats_gpu_count(task)
-            script = task.get("script", "?")
-            entry = per_script[script]
-            entry["runs"] += 1
-            if state == "failed":
-                entry["failures"] += 1
-
-            if runtime is not None:
-                gpu_hours = runtime * gpu_count / 3600.0
-                gpu_hours_total += gpu_hours
-                entry["gpu_hours"] += gpu_hours
-                entry["runtimes"].append(runtime)
-                per_day[end.strftime("%Y-%m-%d")] += gpu_hours
-                for idx in task_gpu_indices(task):
-                    per_gpu[idx]["hours"] += runtime / 3600.0
-                    per_gpu[idx]["tasks"] += 1
-
-            metrics = task.get("gpu_metrics") or {}
-            util = metrics.get("avg_util")
-            if isinstance(util, (int, float)) and runtime:
-                # Weight by GPU-seconds (runtime * gpu_count) so multi-GPU jobs
-                # are weighted proportionally to the GPUs they occupied.
-                weight = runtime * max(1, gpu_count)
-                util_weighted += util * weight
-                util_weight_total += weight
-                util_tasks += 1
-            peak = metrics.get("peak_mem_mib")
-            if isinstance(peak, (int, float)):
-                prev = entry["peak_mem_mib"]
-                entry["peak_mem_mib"] = max(prev, peak) if prev is not None else peak
-
-    def dist(values: list[float]) -> dict | None:
-        if not values:
-            return None
-        return {
-            "avg": sum(values) / len(values),
-            "p50": statistics.median(values),
-            "max": max(values),
-        }
-
-    scripts = [
-        {
-            "script": script,
-            "runs": e["runs"],
-            "failures": e["failures"],
-            "gpu_hours": round(e["gpu_hours"], 2),
-            "avg_runtime": (sum(e["runtimes"]) / len(e["runtimes"])) if e["runtimes"] else None,
-            "peak_mem_mib": e["peak_mem_mib"],
-        }
-        for script, e in per_script.items()
-    ]
-    scripts.sort(key=lambda s: (-s["gpu_hours"], -s["runs"]))
-
-    total = n_done + n_failed + n_killed
-    return {
-        "days": days,
-        "done": n_done,
-        "failed": n_failed,
-        "killed": n_killed,
-        "total": total,
-        "success_rate": (n_done / total) if total else None,
-        "gpu_hours_total": round(gpu_hours_total, 2),
-        "wait": dist(waits),
-        "runtime": dist(runtimes),
-        "avg_util": (util_weighted / util_weight_total) if util_weight_total else None,
-        "util_tasks": util_tasks,
-        "per_gpu": {
-            idx: {"hours": round(v["hours"], 2), "tasks": v["tasks"]}
-            for idx, v in sorted(per_gpu.items())
-        },
-        "per_day": [
-            {"date": day, "gpu_hours": round(hours, 2)}
-            for day, hours in sorted(per_day.items())
-        ],
-        "per_script": scripts,
-    }
+    with open_store() as store:
+        return store.collect_stats(days)
 
 
 def _stats_bar(value: float, peak: float, width: int = 22) -> str:
@@ -1013,82 +948,66 @@ def cmd_stats(args) -> None:
 # ── gc ────────────────────────────────────────────────────────────────────────
 
 def cmd_gc(args) -> None:
-    """Prune finished task history, logs, and stale temp files."""
+    """Prune finished task history in SQLite, their logs, orphaned logs, and stale temp files."""
     if args.days < 0:
         die("--days must be >= 0")
     cutoff = datetime.now(tz=timezone.utc) - timedelta(days=args.days)
-    cutoff_ts = cutoff.timestamp()
-    # Guard against deleting logs for tasks enqueued concurrently when --days 0.
-    orphan_cutoff_ts = min(cutoff_ts, time.time() - 5.0)
+    orphan_cutoff_ts = min(cutoff.timestamp(), time.time() - 5.0)
 
-    # Protect dependency targets of both queued AND running tasks (a running
-    # task may later auto-retry or be deferred back into queue/ with its
-    # original depends_on intact).
-    protected: set[str] = set()
-    for state_dir in (QUEUE_DIR, RUNNING_DIR):
-        for task in list_tasks(state_dir):
-            protected.update(task.get("depends_on") or [])
+    with open_store() as store:
+        pruned_ids = store.gc_history(args.days, dry_run=args.dry_run)
+        live_ids = store.all_task_ids()
 
-    doomed: list[Path] = []
-    n_records = n_orphan_logs = n_stale = 0
+    n_records = len(pruned_ids)
+    pruned_set = set(pruned_ids)
+    doomed_files: list[Path] = []
+    for tid in pruned_ids:
+        for extra in (LOGS_DIR / f"{tid}.log", EXIT_CODES_DIR / f"{tid}.rc"):
+            if extra.exists():
+                doomed_files.append(extra)
 
-    for state_dir in (DONE_DIR, FAILED_DIR):
-        for task in list_tasks(state_dir):
-            if task["id"] in protected:
-                continue
-            end = parse_iso(task.get("end_time"))
-            if end is None or end >= cutoff:
-                continue
-            doomed.append(task["_path"])
-            n_records += 1
-            for extra in (LOGS_DIR / f"{task['id']}.log",
-                          EXIT_CODES_DIR / f"{task['id']}.rc"):
-                if extra.exists():
-                    doomed.append(extra)
-
-    # Task logs and exit codes whose task JSON is gone from every state dir.
-    live_ids = task_ids_in_all_state_dirs()
+    n_orphan_logs = 0
     log_candidates = []
     if LOGS_DIR.exists():
         log_candidates.extend(LOGS_DIR.glob("*.log"))
     if EXIT_CODES_DIR.exists():
         log_candidates.extend(EXIT_CODES_DIR.glob("*.rc"))
     for log in log_candidates:
-        if log.stem in live_ids or log.stem.startswith("warmup"):
+        if log.stem in live_ids or log.stem in pruned_set or log.stem.startswith("warmup"):
             continue
         try:
             if log.stat().st_mtime < orphan_cutoff_ts:
-                doomed.append(log)
+                doomed_files.append(log)
                 n_orphan_logs += 1
         except OSError:
             continue
 
-    # Leftover atomic-write temp files from crashed writers (older than a day).
+    n_stale = 0
     tmp_cutoff = time.time() - 86400
-    for directory in ALL_DIRS:
+    for directory in [SCHEDULER_HOME, *ALL_DIRS]:
         if not directory.exists():
             continue
         for tmp in directory.glob(".*.tmp"):
             try:
                 if tmp.stat().st_mtime < tmp_cutoff:
-                    doomed.append(tmp)
+                    doomed_files.append(tmp)
                     n_stale += 1
             except OSError:
                 continue
 
     freed = 0
-    for path in doomed:
+    for path in doomed_files:
         try:
             freed += path.stat().st_size
         except OSError:
             pass
 
-    if not doomed:
+    if n_records == 0 and not doomed_files:
         print(colour("·", GREY), f"Nothing to clean (history younger than {args.days:g} days).")
         return
 
     if not args.dry_run:
-        for path in doomed:
+        for path in doomed_files:
             path.unlink(missing_ok=True)
 
     verb = "Would remove" if args.dry_run else "Removed"
@@ -1103,11 +1022,6 @@ def cmd_gc(args) -> None:
 # ── wait ──────────────────────────────────────────────────────────────────────
 
 def cmd_wait(args) -> None:
-    try:
-        ids = [resolve_task_id_prefix(ref) for ref in args.task_ids]
-    except (LookupError, ValueError) as exc:
-        die(str(exc))
-
     deadline = None
     if args.timeout is not None:
         try:
@@ -1115,35 +1029,41 @@ def cmd_wait(args) -> None:
         except ValueError as exc:
             die(str(exc))
 
-    pending = list(dict.fromkeys(ids))
-    failures = 0
-    while pending:
-        for task_id in list(pending):
-            state = probe_task_state(task_id)
-            if state == "done":
-                print(colour("✓", GREEN), f"{task_id} done")
-                pending.remove(task_id)
-            elif state == "failed":
-                task = read_task(FAILED_DIR / f"{task_id}.json") or {}
-                rc = task.get("returncode")
-                reason = f"rc={rc}" if rc is not None else "killed"
-                note = task.get("failure_note")
-                suffix = f"  [{note}]" if note else ""
-                print(colour("✗", RED), f"{task_id} FAILED ({reason}){suffix}")
-                pending.remove(task_id)
-                failures += 1
-            elif state == "gone":
-                print(colour("✗", RED), f"{task_id} disappeared (deleted?)")
-                pending.remove(task_id)
-                failures += 1
-        if not pending:
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            print(colour("✗", RED),
-                  f"timed out waiting for {len(pending)} task{'s' if len(pending) != 1 else ''}: "
-                  + " ".join(pending), file=sys.stderr)
-            sys.exit(124)
-        time.sleep(0.25)
+    with open_store() as store:
+        try:
+            ids = [store.resolve_task_id_prefix(ref) for ref in args.task_ids]
+        except (LookupError, ValueError) as exc:
+            die(str(exc))
+
+        pending = list(dict.fromkeys(ids))
+        failures = 0
+        while pending:
+            for task_id in list(pending):
+                task = store.get_task(task_id)
+                state = task["_state"] if task is not None else "gone"
+                if state == "done":
+                    print(colour("✓", GREEN), f"{task_id} done")
+                    pending.remove(task_id)
+                elif state == "failed":
+                    rc = task.get("returncode") if task else None
+                    reason = f"rc={rc}" if rc is not None else "killed"
+                    note = task.get("failure_note") if task else ""
+                    suffix = f"  [{note}]" if note else ""
+                    print(colour("✗", RED), f"{task_id} FAILED ({reason}){suffix}")
+                    pending.remove(task_id)
+                    failures += 1
+                elif state == "gone":
+                    print(colour("✗", RED), f"{task_id} disappeared (deleted?)")
+                    pending.remove(task_id)
+                    failures += 1
+            if not pending:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                print(colour("✗", RED),
+                      f"timed out waiting for {len(pending)} task{'s' if len(pending) != 1 else ''}: "
+                      + " ".join(pending), file=sys.stderr)
+                sys.exit(124)
+            time.sleep(0.25)
 
     sys.exit(1 if failures else 0)
 
@@ -1176,25 +1096,37 @@ def main() -> None:
                         help=f"Seconds to wait for idle GPU memory to release (default: {DEFAULT_CONFIG['gpu_ready_timeout']}).")
     p_init.add_argument("--metrics-interval", type=float, default=None,
                         help=f"Seconds between nvidia-smi telemetry samples; 0 disables (default: {DEFAULT_CONFIG['metrics_interval']}).")
+    p_init.add_argument("--db-path", default=None, metavar="PATH",
+                        help="Custom path for SQLite state.db (useful when $HOME is on NFS).")
     p_init.add_argument("--drain-after", default=None, metavar="DUR",
                         help="How long a blocked whole-GPU task waits before GPUs are "
                              "drained for it (e.g. 10m, 600; 'off' disables; "
                              f"default: {DEFAULT_CONFIG['multi_gpu_drain_sec']:.0f}s).")
 
-    # start
+    # start / stop / restart / status
     p_start = sub.add_parser("start", help="Start the dispatcher daemon.")
     p_start.add_argument("--foreground", "-f", action="store_true",
                          help="Run in the foreground (don't daemonise).")
-
-    # stop
     sub.add_parser("stop", help="Stop the dispatcher daemon.")
-
-    # restart
     p_restart = sub.add_parser("restart", help="Restart the dispatcher daemon.")
     p_restart.add_argument("--foreground", "-f", action="store_true")
-
-    # status
     sub.add_parser("status", help="Show dispatcher and queue status.")
+
+    # inspect
+    p_inspect = sub.add_parser(
+        "inspect",
+        help="Show full task metadata, attempt history, and lifecycle event timeline.",
+    )
+    p_inspect.add_argument("task_id", metavar="TASK_ID", help="Task ID or unique prefix.")
+    p_inspect.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+    # migrate
+    p_migrate = sub.add_parser(
+        "migrate",
+        help="Import legacy v1 JSON state directories into SQLite state.db.",
+    )
+    p_migrate.add_argument("--dry-run", "-n", action="store_true",
+                           help="Report what would be migrated without writing state.db.")
 
     # logs
     p_logs = sub.add_parser("logs", help="Print dispatcher log or a task's log.")
@@ -1205,93 +1137,58 @@ def main() -> None:
     p_logs.add_argument("-f", "--follow", action="store_true",
                         help="Follow the log as it grows (like tail -f).")
 
-    # pause / resume
+    # pause / resume / clear-queue
     sub.add_parser("pause", help="Pause dispatching of queued tasks.")
     sub.add_parser("resume", help="Resume dispatching of queued tasks.")
-
-    # clear-queue
     sub.add_parser("clear-queue", help="Delete all pending tasks from the queue.")
 
-    # retry
+    # retry / defer / preempt / kill / priority
     p_retry = sub.add_parser("retry", help="Move a failed task back to the queue.")
     p_retry.add_argument("task_id", metavar="TASK_ID", help="Failed task ID or unique prefix.")
 
-    # defer / preempt
-    p_defer = sub.add_parser(
-        "defer",
-        help="Kill a running task and put it back in the queue.",
-    )
+    p_defer = sub.add_parser("defer", help="Kill a running task and put it back in the queue.")
     p_defer.add_argument("task_id", metavar="TASK_ID", help="Running task ID or unique prefix.")
-    p_preempt = sub.add_parser(
-        "preempt",
-        help="Alias for defer.",
-    )
+    p_preempt = sub.add_parser("preempt", help="Alias for defer.")
     p_preempt.add_argument("task_id", metavar="TASK_ID", help="Running task ID or unique prefix.")
 
-    # kill task
-    p_kill = sub.add_parser(
-        "kill",
-        help="Kill a queued/running task and move it to failed without a return code.",
-    )
+    p_kill = sub.add_parser("kill", help="Kill a queued/running task and move it to failed without a return code.")
     p_kill.add_argument("task_id", metavar="TASK_ID", help="Queued/running task ID or unique prefix.")
 
-    # priority
     p_priority = sub.add_parser("priority", help="Change a queued task's priority.")
     p_priority.add_argument("task_id", metavar="TASK_ID", help="Queued task ID or unique prefix.")
-    p_priority.add_argument("priority", type=int, metavar="PRIORITY",
-                            help="New integer priority; lower runs first.")
+    p_priority.add_argument("priority", type=int, metavar="PRIORITY", help="New integer priority; lower runs first.")
     p_set_priority = sub.add_parser("set-priority", help="Alias for priority.")
     p_set_priority.add_argument("task_id", metavar="TASK_ID", help="Queued task ID or unique prefix.")
-    p_set_priority.add_argument("priority", type=int, metavar="PRIORITY",
-                                help="New integer priority; lower runs first.")
+    p_set_priority.add_argument("priority", type=int, metavar="PRIORITY", help="New integer priority; lower runs first.")
 
-    # kill-gpu
+    # kill-gpu / add-gpu
     p_kill_gpu = sub.add_parser(
         "kill-gpu",
         help="Kill any running task on a GPU (re-enqueuing it) and remove it from the managed list.",
     )
-    p_kill_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX",
-                            help="GPU index to release.")
+    p_kill_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX", help="GPU index to release.")
 
-    # add-gpu
     p_add_gpu = sub.add_parser("add-gpu", help="Add a GPU to the managed list.")
-    p_add_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX",
-                           help="GPU index to add.")
+    p_add_gpu.add_argument("gpu", type=int, metavar="GPU_INDEX", help="GPU index to add.")
 
     # stats
     p_stats = sub.add_parser("stats", help="Usage statistics from task history.")
-    p_stats.add_argument("--days", type=float, default=7.0, metavar="N",
-                         help="History window in days (default: 7).")
-    p_stats.add_argument("--json", action="store_true",
-                         help="Emit machine-readable JSON.")
+    p_stats.add_argument("--days", type=float, default=7.0, metavar="N", help="History window in days (default: 7).")
+    p_stats.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
     # gc
-    p_gc = sub.add_parser(
-        "gc",
-        help="Prune old done/failed task records, their logs, and stale temp files.",
-    )
-    p_gc.add_argument("--days", type=float, default=30.0, metavar="N",
-                      help="Remove finished tasks older than N days (default: 30).")
-    p_gc.add_argument("--dry-run", "-n", action="store_true",
-                      help="Report what would be removed without deleting anything.")
+    p_gc = sub.add_parser("gc", help="Prune old done/failed task records, their logs, and stale temp files.")
+    p_gc.add_argument("--days", type=float, default=30.0, metavar="N", help="Remove finished tasks older than N days (default: 30).")
+    p_gc.add_argument("--dry-run", "-n", action="store_true", help="Report what would be removed without deleting anything.")
 
     # wait
-    p_wait = sub.add_parser(
-        "wait",
-        help="Block until the given tasks finish; exit 0 only if all succeeded.",
-    )
-    p_wait.add_argument("task_ids", nargs="+", metavar="TASK_ID",
-                        help="Task ID(s) or unique prefixes to wait for.")
-    p_wait.add_argument("--timeout", "-t", default=None, metavar="DUR",
-                        help="Give up after DUR (e.g. 90s, 15m, 2h); exit 124.")
+    p_wait = sub.add_parser("wait", help="Block until the given tasks finish; exit 0 only if all succeeded.")
+    p_wait.add_argument("task_ids", nargs="+", metavar="TASK_ID", help="Task ID(s) or unique prefixes to wait for.")
+    p_wait.add_argument("--timeout", "-t", default=None, metavar="DUR", help="Give up after DUR (e.g. 90s, 15m, 2h); exit 124.")
 
     # nuke
-    p_nuke = sub.add_parser(
-        "nuke",
-        help="Kill all running tasks, clear the queue, and stop the dispatcher.",
-    )
-    p_nuke.add_argument("--yes", "-y", action="store_true",
-                        help="Skip confirmation prompt.")
+    p_nuke = sub.add_parser("nuke", help="Kill all running tasks, clear the queue, and stop the dispatcher.")
+    p_nuke.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt.")
 
     args = parser.parse_args()
 
@@ -1301,6 +1198,8 @@ def main() -> None:
         "stop":         cmd_stop,
         "restart":      cmd_restart,
         "status":       cmd_status,
+        "inspect":      cmd_inspect,
+        "migrate":      cmd_migrate,
         "logs":         cmd_logs,
         "pause":        cmd_pause,
         "resume":       cmd_resume,

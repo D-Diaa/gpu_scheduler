@@ -24,16 +24,13 @@ an AI agent.  Read this before issuing any commands.
 
 ## Installation paths
 
-State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`).
+State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`; override DB path with `GPU_SCHEDULER_DB` or `db_path` in `config.json`).
 
 | Path | Purpose |
 |---|---|
-| `~/.gpu-scheduler/lib/` | Python modules: `common.py`, `dispatcher.py`, `ipc.py`, `nvidia.py`, `proc.py`, `scheduler.py`, `tasks.py`, `warmup.py`, `watch.py` |
-| `~/.gpu-scheduler/config.json` | GPU indices, warmup size, poll interval, telemetry/drain settings |
-| `~/.gpu-scheduler/queue/` | Pending task JSON files |
-| `~/.gpu-scheduler/running/` | Currently running task JSON files |
-| `~/.gpu-scheduler/done/` | Completed task JSON files |
-| `~/.gpu-scheduler/failed/` | Failed task JSON files |
+| `~/.gpu-scheduler/lib/` | Python modules: `common.py`, `dispatcher.py`, `ipc.py`, `migrate.py`, `nvidia.py`, `proc.py`, `scheduler.py`, `store.py`, `tasks.py`, `warmup.py`, `watch.py` |
+| `~/.gpu-scheduler/config.json` | GPU indices, warmup size, poll interval, telemetry/drain/DB settings |
+| `~/.gpu-scheduler/state.db` | SQLite (WAL) database: `tasks`, `task_deps`, `task_attempts`, `task_events` |
 | `~/.gpu-scheduler/logs/` | Per-task stdout/stderr logs |
 | `~/.gpu-scheduler/exit-codes/` | Per-task exit-code sidecars used for restart recovery |
 | `~/.gpu-scheduler/dispatcher.sock` | Owner-only Unix domain socket for live CLI control actions |
@@ -62,7 +59,8 @@ State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`).
   "gpu_ready_free_frac": 0.90,      // required free VRAM before first task on an idle GPU
   "gpu_ready_timeout":  30.0,       // max seconds to wait for warmup memory to release
   "metrics_interval":   10.0,       // seconds between nvidia-smi telemetry samples; 0 disables
-  "multi_gpu_drain_sec": 600.0      // blocked whole-GPU task waits this long before GPUs drain for it; 0 disables
+  "multi_gpu_drain_sec": 600.0,     // blocked whole-GPU task waits this long before GPUs drain for it; 0 disables
+  "db_path":            null        // optional custom path for state.db (e.g. local SSD if $HOME is NFS)
 }
 ```
 
@@ -529,6 +527,7 @@ common.signal_dispatcher()
 ```
 ~/.gpu-scheduler/
 ├── config.json
+├── state.db                ← SQLite (WAL) tasks, deps, attempts, and events
 ├── dispatcher.log          ← rotated (10 MiB × 5)
 ├── dispatcher.pid          ← only while running
 ├── dispatcher.lock         ← held by live dispatcher
@@ -539,20 +538,14 @@ common.signal_dispatcher()
 │   ├── common.py
 │   ├── dispatcher.py
 │   ├── ipc.py
+│   ├── migrate.py
 │   ├── nvidia.py
 │   ├── proc.py
 │   ├── scheduler.py
+│   ├── store.py
 │   ├── tasks.py
 │   ├── warmup.py
 │   └── watch.py
-├── queue/
-│   └── <task_id>.json      ← enqueued, not yet started
-├── running/
-│   └── <task_id>.json      ← currently running
-├── done/
-│   └── <task_id>.json      ← finished with rc=0
-├── failed/
-│   └── <task_id>.json      ← finished with rc≠0
 ├── requests/
 │   └── <request_id>.json   ← fallback file-based task action request
 ├── request-results/

@@ -82,14 +82,17 @@ def running_sort_key(task: dict) -> tuple[tuple[int, int | str], str, str]:
 
 
 def load_status_snapshot(
-    task_cache: TaskDirCache,
+    task_cache=None,
     *,
     done_limit: int | None = 5,
     failed_limit: int | None = 5,
     include_gpu_metrics: bool = False,
     query_metrics_fn=query_gpu_metrics,
+    script_filter: str | None = None,
+    since_iso: str | None = None,
+    state_filter: str | None = None,
 ) -> dict:
-    """Collect scheduler state in a shape shared by human, JSON, and watch views."""
+    """Collect scheduler state from SQLite in a shape shared by human, JSON, and watch views."""
     pid = read_dispatcher_pid()
     running = pid is not None
     config_error = None
@@ -103,30 +106,48 @@ def load_status_snapshot(
         cfg = {"error": str(exc)}
         config_error = f"invalid config: {exc}"
 
-    rtasks = sorted(task_cache.list_tasks(RUNNING_DIR), key=running_sort_key)
-    qtasks = sorted_queue(task_cache.list_tasks(QUEUE_DIR))
-    needs_dependency_ids = any(task.get("depends_on") for task in qtasks)
-    dtasks, done_count, done_ids = task_cache.list_recent_tasks(
-        DONE_DIR,
-        done_limit,
-        include_ids=needs_dependency_ids,
-    )
-    ftasks, failed_count, failed_ids = task_cache.list_recent_tasks(
-        FAILED_DIR,
-        failed_limit,
-        include_ids=needs_dependency_ids,
-    )
-    if needs_dependency_ids:
-        known_ids = done_ids | failed_ids
-        known_ids.update(task.get("id", "") for task in qtasks)
-        known_ids.update(task.get("id", "") for task in rtasks)
-        known_ids.discard("")
-    else:
-        known_ids = set()
+    with _COMMON_REF.open_store(cfg=cfg if cfg and "error" not in cfg else None) as store:
+        counts = store.count_by_state()
+        rtasks = (
+            sorted(
+                store.list_tasks("running", script=script_filter, since=since_iso),
+                key=running_sort_key,
+            )
+            if state_filter in (None, "running")
+            else []
+        )
+        qtasks = (
+            store.list_tasks("queue", script=script_filter, since=since_iso)
+            if state_filter in (None, "queue")
+            else []
+        )
+        dtasks = (
+            store.list_tasks("done", limit=done_limit, script=script_filter, since=since_iso)
+            if state_filter in (None, "done")
+            else []
+        )
+        ftasks = (
+            store.list_tasks("failed", limit=failed_limit, script=script_filter, since=since_iso)
+            if state_filter in (None, "failed")
+            else []
+        )
+
+        dep_ids = {
+            dep for task in qtasks for dep in (task.get("depends_on") or [])
+        }
+        if dep_ids:
+            done_ids, failed_ids, known_ids = store.dependency_status_sets(dep_ids)
+        else:
+            done_ids, failed_ids, known_ids = set(), set(), set()
 
     gpus = cfg.get("gpu_indices", [])
     tpg = cfg.get("tasks_per_gpu", 1)
-    used = used_slots(rtasks, tpg)
+    # Slot usage always reflects all actually running tasks even when filtered.
+    all_running = rtasks
+    if state_filter not in (None, "running") or script_filter or since_iso:
+        with _COMMON_REF.open_store(cfg=cfg if cfg and "error" not in cfg else None) as store:
+            all_running = store.list_tasks("running")
+    used = used_slots(all_running, tpg)
     gpu_metrics = {}
     if include_gpu_metrics and gpus:
         gpu_metrics = query_metrics_fn(gpus)
@@ -149,10 +170,10 @@ def load_status_snapshot(
         "done": dtasks,
         "failed": ftasks,
         "counts": {
-            "running": len(rtasks),
-            "queue": len(qtasks),
-            "done": done_count,
-            "failed": failed_count,
+            "running": counts["running"],
+            "queue": counts["queue"],
+            "done": counts["done"],
+            "failed": counts["failed"],
         },
         "done_ids": done_ids,
         "failed_ids": failed_ids,
