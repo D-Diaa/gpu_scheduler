@@ -18,95 +18,81 @@ Exit codes
   1  One or more task IDs were not found in the queue (or were ambiguous).
 """
 
+import argparse
+import os
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 # ── Bootstrap ─────────────────────────────────────────────────────────────────
-_LIB = Path.home() / ".gpu-scheduler" / "lib"
-sys.path.insert(0, str(_LIB))
+_SCHED_HOME = Path(os.environ.get("GPU_SCHEDULER_HOME", "").strip() or (Path.home() / ".gpu-scheduler")).expanduser()
+_INSTALLED_LIB = _SCHED_HOME / "lib"
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+_LIB = _INSTALLED_LIB if (_INSTALLED_LIB / "common.py").exists() else _REPO_SRC
+if str(_LIB) not in sys.path:
+    sys.path.insert(0, str(_LIB))
 
 from common import (
-    QUEUE_DIR, RUNNING_DIR, FAILED_DIR,
-    list_tasks, write_task, signal_dispatcher,
-    colour, GREEN, RED, YELLOW, GREY, die,
+    GREEN,
+    RED,
+    YELLOW,
+    __version__,
+    colour,
+    delete_queued_task_direct,
+    dispatcher_action,
+    is_dispatcher_running,
 )
 
 
-def _find_in_queue(task_id: str) -> list[Path]:
-    """Return queue files whose name starts with task_id."""
-    return [p for p in QUEUE_DIR.glob("*.json") if p.stem.startswith(task_id)]
+def delete_task(task_ref: str) -> bool:
+    """Attempt to delete a queued task. Returns True on success."""
+    if is_dispatcher_running():
+        result = dispatcher_action("delete_task", timeout=10.0, task_ref=task_ref)
+        if result is None:
+            print(
+                colour(f"  {task_ref}: dispatcher did not reply before timeout.", RED),
+                file=sys.stderr,
+            )
+            return False
+        if not result.get("ok"):
+            msg = result.get("message", f"{task_ref}: delete failed")
+            col = YELLOW if result.get("error_kind") == "PermissionError" else RED
+            print(colour(f"  {msg}", col), file=sys.stderr)
+            return False
+        task_id = result.get("task_id", task_ref)
+        print(colour("✓", GREEN), f"Deleted {task_id}")
+        for dep_id in result.get("cascaded") or []:
+            print(colour("✓", GREEN), f"Cascade-failed {dep_id} (dependency deleted).")
+        return True
 
+    try:
+        task_id, cascaded = delete_queued_task_direct(task_ref)
+    except PermissionError as exc:
+        print(colour(f"  {exc}", YELLOW), file=sys.stderr)
+        return False
+    except (LookupError, ValueError) as exc:
+        print(colour(f"  {exc}", RED), file=sys.stderr)
+        return False
 
-def _cascade_fail_dependents(deleted_id: str) -> None:
-    for task in list_tasks(QUEUE_DIR):
-        deps = task.get("depends_on") or []
-        if deleted_id not in deps:
-            continue
-        result = {k: v for k, v in task.items() if not k.startswith("_")}
-        result["end_time"] = datetime.now(tz=timezone.utc).isoformat()
-        result["returncode"] = -2
-        result["failure_note"] = f"dependency deleted: {deleted_id}"
-        write_task(FAILED_DIR, result)
-        task["_path"].unlink(missing_ok=True)
-        print(colour("✓", GREEN), f"Cascade-failed {task['id']} (dependency deleted).")
-
-
-def delete_task(task_id: str) -> str | None:
-    """
-    Attempt to delete a queued task.
-    Returns the deleted task's full ID, or None on failure (prints reason).
-    """
-    matches = _find_in_queue(task_id)
-
-    if not matches:
-        # Check if it's running
-        running = list(RUNNING_DIR.glob(f"{task_id}*.json"))
-        if running:
-            print(colour(f"  {task_id}: task is currently RUNNING – cannot delete.", YELLOW),
-                  file=sys.stderr)
-        else:
-            print(colour(f"  {task_id}: not found in queue.", RED), file=sys.stderr)
-        return None
-
-    if len(matches) > 1:
-        print(colour(f"  {task_id}: ambiguous prefix, matches:", RED), file=sys.stderr)
-        for m in matches:
-            print(f"    {m.stem}", file=sys.stderr)
-        return None
-
-    path = matches[0]
-    path.unlink(missing_ok=True)
-    print(colour("✓", GREEN), f"Deleted {path.stem}")
-    return path.stem
+    print(colour("✓", GREEN), f"Deleted {task_id}")
+    for dep_id, _note in cascaded:
+        print(colour("✓", GREEN), f"Cascade-failed {dep_id} (dependency deleted).")
+    return True
 
 
 def main() -> None:
-    import argparse
     parser = argparse.ArgumentParser(
         prog="gpu-delete",
         description="Delete one or more queued tasks.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("task_ids", nargs="+", metavar="TASK_ID",
                         help="Task ID(s) to delete. Prefix match supported.")
     args = parser.parse_args()
 
     ok = True
-    deleted: list[str] = []
     for tid in args.task_ids:
-        deleted_id = delete_task(tid)
-        if deleted_id is None:
+        if not delete_task(tid):
             ok = False
-        else:
-            deleted.append(deleted_id)
-
-    for tid in deleted:
-        _cascade_fail_dependents(tid)
-
-    if deleted:
-        # Wake the dispatcher so any pending reservation for a deleted task
-        # is released immediately.
-        signal_dispatcher()
 
     sys.exit(0 if ok else 1)
 

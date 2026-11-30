@@ -3,7 +3,7 @@
 #
 # What this does
 # ──────────────
-# 1. Copies src/ → ~/.gpu-scheduler/lib/
+# 1. Copies src/*.py → ~/.gpu-scheduler/lib/
 # 2. Copies bin/ scripts → ~/.local/bin/  (with execute bit)
 # 3. Creates the state directories under ~/.gpu-scheduler/
 #
@@ -20,7 +20,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCHED_HOME="${HOME}/.gpu-scheduler"
+SCHED_HOME="${GPU_SCHEDULER_HOME:-${HOME}/.gpu-scheduler}"
 LIB_DIR="${SCHED_HOME}/lib"
 BIN_DIR="${HOME}/.local/bin"
 
@@ -29,27 +29,40 @@ echo "    Source : ${REPO_DIR}"
 echo "    Lib    : ${LIB_DIR}"
 echo "    Bin    : ${BIN_DIR}"
 
+_pid_is_dispatcher() {
+    local pid="$1"
+    if [[ -r "/proc/${pid}/cmdline" ]]; then
+        tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q "dispatcher\.py"
+        return $?
+    fi
+    return 0
+}
+
 # ── Stop running dispatcher before touching any files ─────────────────────────
 WAS_RUNNING=0
 PID_FILE="${SCHED_HOME}/dispatcher.pid"
 if [[ -f "${PID_FILE}" ]]; then
-    PID=$(cat "${PID_FILE}" 2>/dev/null || true)
-    if [[ -n "${PID}" ]] && kill -0 "${PID}" 2>/dev/null; then
-        echo "==> Stopping running dispatcher (PID ${PID})..."
-        kill -TERM "${PID}"
-        # Wait up to 60 s for clean exit. The dispatcher may be inside a
-        # GPU-ready wait before it can process SIGTERM.
-        for _ in $(seq 1 120); do
-            sleep 0.5
-            kill -0 "${PID}" 2>/dev/null || { WAS_RUNNING=1; break; }
-        done
-        if kill -0 "${PID}" 2>/dev/null; then
-            echo "    (SIGTERM timed out – sending SIGKILL)"
-            kill -9 "${PID}" 2>/dev/null || true
-        else
+    PID=$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true)
+    if [[ -n "${PID}" && "${PID}" =~ ^[0-9]+$ ]] && kill -0 "${PID}" 2>/dev/null; then
+        if _pid_is_dispatcher "${PID}"; then
             WAS_RUNNING=1
+            echo "==> Stopping running dispatcher (PID ${PID})..."
+            kill -TERM "${PID}" 2>/dev/null || true
+            # Wait up to 60 s for clean exit.
+            for _ in $(seq 1 120); do
+                sleep 0.5
+                kill -0 "${PID}" 2>/dev/null || break
+            done
+            if kill -0 "${PID}" 2>/dev/null && _pid_is_dispatcher "${PID}"; then
+                echo "    (SIGTERM timed out – sending SIGKILL)"
+                kill -9 "${PID}" 2>/dev/null || true
+                rm -f "${PID_FILE}" "${SCHED_HOME}/dispatcher.sock"
+            fi
+            echo "    Dispatcher stopped."
+        else
+            echo "==> Ignoring stale dispatcher.pid (PID ${PID} is not dispatcher.py)."
+            rm -f "${PID_FILE}"
         fi
-        echo "    Dispatcher stopped."
     fi
 fi
 
@@ -66,9 +79,9 @@ mkdir -p "${SCHED_HOME}/request-results"
 mkdir -p "${BIN_DIR}"
 
 # ── Copy library files ────────────────────────────────────────────────────────
-cp -f "${REPO_DIR}/src/common.py"     "${LIB_DIR}/common.py"
-cp -f "${REPO_DIR}/src/dispatcher.py" "${LIB_DIR}/dispatcher.py"
-cp -f "${REPO_DIR}/src/warmup.py"     "${LIB_DIR}/warmup.py"
+for mod in "${REPO_DIR}"/src/*.py; do
+    cp -f "${mod}" "${LIB_DIR}/$(basename "${mod}")"
+done
 
 # ── Install CLI binaries ──────────────────────────────────────────────────────
 for script in gpu-scheduler gpu-enqueue gpu-delete gpu-status; do
@@ -80,14 +93,17 @@ for script in gpu-scheduler gpu-enqueue gpu-delete gpu-status; do
 done
 
 # ── PATH hint ─────────────────────────────────────────────────────────────────
-if ! echo "${PATH}" | grep -q "${BIN_DIR}"; then
-    echo ""
-    echo "  ⚠ ${BIN_DIR} is not in your PATH."
-    echo "  Add this to ~/.bashrc or ~/.zshrc:"
-    echo ""
-    echo '      export PATH="${HOME}/.local/bin:${PATH}"'
-    echo ""
-fi
+case ":${PATH}:" in
+    *":${BIN_DIR}:"*) ;;
+    *)
+        echo ""
+        echo "  ⚠ ${BIN_DIR} is not in your PATH."
+        echo "  Add this to ~/.bashrc or ~/.zshrc:"
+        echo ""
+        echo '      export PATH="${HOME}/.local/bin:${PATH}"'
+        echo ""
+        ;;
+esac
 
 echo ""
 echo "==> Installation complete."

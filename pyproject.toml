@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpu-scheduler"
+version = "0.2.0"
+description = "Lightweight user-space GPU job scheduler for a single Unix user on a multi-GPU machine."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/D-Diaa/gpu_scheduler"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = [
+    "common",
+    "dispatcher",
+    "ipc",
+    "nvidia",
+    "proc",
+    "scheduler",
+    "tasks",
+    "warmup",
+    "watch",
+]
+script-files = [
+    "bin/gpu-scheduler",
+    "bin/gpu-enqueue",
+    "bin/gpu-delete",
+    "bin/gpu-status",
+]

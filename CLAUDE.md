@@ -24,19 +24,22 @@ an AI agent.  Read this before issuing any commands.
 
 ## Installation paths
 
+State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`).
+
 | Path | Purpose |
 |---|---|
-| `~/.gpu-scheduler/lib/` | Python source: `common.py`, `dispatcher.py`, `warmup.py` |
-| `~/.gpu-scheduler/config.json` | GPU indices, warmup size, poll interval |
+| `~/.gpu-scheduler/lib/` | Python modules: `common.py`, `dispatcher.py`, `ipc.py`, `nvidia.py`, `proc.py`, `scheduler.py`, `tasks.py`, `warmup.py`, `watch.py` |
+| `~/.gpu-scheduler/config.json` | GPU indices, warmup size, poll interval, telemetry/drain settings |
 | `~/.gpu-scheduler/queue/` | Pending task JSON files |
 | `~/.gpu-scheduler/running/` | Currently running task JSON files |
 | `~/.gpu-scheduler/done/` | Completed task JSON files |
 | `~/.gpu-scheduler/failed/` | Failed task JSON files |
 | `~/.gpu-scheduler/logs/` | Per-task stdout/stderr logs |
 | `~/.gpu-scheduler/exit-codes/` | Per-task exit-code sidecars used for restart recovery |
-| `~/.gpu-scheduler/requests/` | Pending live-dispatcher task action requests |
-| `~/.gpu-scheduler/request-results/` | Short-lived task action request results |
-| `~/.gpu-scheduler/dispatcher.log` | Dispatcher daemon log |
+| `~/.gpu-scheduler/dispatcher.sock` | Owner-only Unix domain socket for live CLI control actions |
+| `~/.gpu-scheduler/requests/` | File-based fallback for live-dispatcher task action requests |
+| `~/.gpu-scheduler/request-results/` | Short-lived task action request results (fallback IPC) |
+| `~/.gpu-scheduler/dispatcher.log` | Rotating dispatcher daemon log (10 MiB × 5) |
 | `~/.gpu-scheduler/dispatcher.pid` | Daemon PID (exists only while running) |
 | `~/.gpu-scheduler/dispatcher.lock` | Singleton lock held by the live dispatcher |
 | `~/.gpu-scheduler/paused` | Exists while dispatching is paused (`gpu-scheduler pause`) |
@@ -89,19 +92,21 @@ Every task (in queue/, running/, done/, failed/) is a JSON file named
 ```
 
 `timeout` is seconds; omit or `null` for no limit. `max_retries` is the maximum
-number of automatic requeue attempts; `attempt` is incremented on each retry and
-preserved across retries. `array_index` is present only on tasks enqueued via
-`gpu-enqueue --array`; the index is also in the task's `env` as
-`GPU_SCHEDULER_ARRAY_INDEX` (with `GPU_SCHEDULER_ARRAY_SIZE`).
+number of automatic requeue attempts; `attempt` is incremented on each auto-retry
+(and reset on manual `gpu-scheduler retry`). `array_index` is present only on
+tasks enqueued via `gpu-enqueue --array` and is preserved across requeues; the
+index is also in the task's `env` as `GPU_SCHEDULER_ARRAY_INDEX` (with
+`GPU_SCHEDULER_ARRAY_SIZE`).
 
 ### Additional fields added when task starts (running/)
 ```json
 {
-  "start_time":   "2024-05-27T12:35:00.000+00:00",
-  "gpu_index":    0,
-  "gpu_indices":  [0, 1],
-  "gpu_count":    2,
-  "pid":          12345
+  "start_time":    "2024-05-27T12:35:00.000+00:00",
+  "gpu_index":     0,
+  "gpu_indices":   [0, 1],
+  "gpu_count":     2,
+  "pid":           12345,
+  "pid_starttime": 1135881
 }
 ```
 
@@ -110,12 +115,13 @@ preserved across retries. `array_index` is present only on tasks enqueued via
 {
   "end_time":     "2024-05-27T12:40:00.000+00:00",
   "returncode":   0,
-  "failure_note": "optional: reason if script was never started"
+  "failure_note": "optional: reason if script was never started",
+  "gpu_metrics":  { "samples": 12, "peak_mem_mib": 2048, "avg_util": 80.5 }
 }
 ```
 
-`gpu-scheduler kill <task_id>` intentionally moves queued/running tasks to
-`failed/` without a `returncode` field.
+`gpu-scheduler kill <task_id>` and `gpu-scheduler nuke` intentionally move
+killed tasks to `failed/` without a `returncode` field.
 
 ---
 
@@ -326,6 +332,17 @@ CLI kills the process and moves the file directly.
 gpu-scheduler add-gpu 3
 ```
 
+### Usage statistics and waiting on tasks
+
+```bash
+# Usage summary over the last 7 days (or custom window / JSON)
+gpu-scheduler stats
+gpu-scheduler stats --days 30 --json
+
+# Block until task(s) complete (exit 0 all ok, 1 any failed, 124 timeout)
+gpu-scheduler wait <id1> <id2> --timeout 2h
+```
+
 ### Garbage-collecting old history
 
 ```bash
@@ -338,7 +355,7 @@ gpu-scheduler gc --days 7
 gpu-scheduler gc --days 7 --dry-run
 ```
 
-Records that are dependency targets of queued tasks are never pruned.
+Records that are dependency targets of queued or running tasks are never pruned.
 
 ### Nuke (emergency stop)
 
@@ -492,15 +509,16 @@ done
 ### Change warmup size without restarting
 
 ```bash
-# Edit config, then send SIGHUP to reload
+# Edit config atomically, then send SIGHUP to reload
 python3 -c "
-import json, pathlib
-p = pathlib.Path.home() / '.gpu-scheduler/config.json'
-c = json.loads(p.read_text())
+import sys, pathlib
+sys.path.insert(0, str(pathlib.Path.home() / '.gpu-scheduler/lib'))
+import common
+c = common.load_config()
 c['warmup_gb'] = 10.0
-p.write_text(json.dumps(c, indent=2))
+common.save_config(c)
+common.signal_dispatcher()
 "
-kill -HUP $(cat ~/.gpu-scheduler/dispatcher.pid)
 # Warmup size takes effect when the current warmup process is next restarted.
 ```
 
@@ -511,29 +529,36 @@ kill -HUP $(cat ~/.gpu-scheduler/dispatcher.pid)
 ```
 ~/.gpu-scheduler/
 ├── config.json
-├── dispatcher.log
-├── dispatcher.pid        ← only while running
-├── dispatcher.lock       ← held by live dispatcher
-├── paused                ← exists while dispatching is paused
-├── exit-codes/           ← task return-code sidecars for restart recovery
+├── dispatcher.log          ← rotated (10 MiB × 5)
+├── dispatcher.pid          ← only while running
+├── dispatcher.lock         ← held by live dispatcher
+├── dispatcher.sock         ← owner-only Unix domain socket IPC
+├── paused                  ← exists while dispatching is paused
+├── exit-codes/             ← task return-code sidecars for restart recovery
 ├── lib/
 │   ├── common.py
 │   ├── dispatcher.py
-│   └── warmup.py
+│   ├── ipc.py
+│   ├── nvidia.py
+│   ├── proc.py
+│   ├── scheduler.py
+│   ├── tasks.py
+│   ├── warmup.py
+│   └── watch.py
 ├── queue/
-│   └── <task_id>.json    ← enqueued, not yet started
+│   └── <task_id>.json      ← enqueued, not yet started
 ├── running/
-│   └── <task_id>.json    ← currently running
+│   └── <task_id>.json      ← currently running
 ├── done/
-│   └── <task_id>.json    ← finished with rc=0
+│   └── <task_id>.json      ← finished with rc=0
 ├── failed/
-│   └── <task_id>.json    ← finished with rc≠0
+│   └── <task_id>.json      ← finished with rc≠0
 ├── requests/
-│   └── <request_id>.json ← pending dispatcher task action
+│   └── <request_id>.json   ← fallback file-based task action request
 ├── request-results/
-│   └── <request_id>.json ← task action result
+│   └── <request_id>.json   ← fallback task action result
 └── logs/
-    └── <task_id>.log     ← task stdout+stderr
+    └── <task_id>.log       ← task stdout+stderr
 ```
 
 ---

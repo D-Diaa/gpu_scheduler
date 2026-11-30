@@ -1,38 +1,89 @@
 """
-common.py — Shared constants, paths, and utilities for gpu-scheduler.
+common.py — Shared constants, paths, atomic file I/O, caching, and IPC utilities.
 
-All components import from here so that paths are defined in one place.
+All components import shared paths and state helpers from here so directories
+and schemas are defined in one place.
 """
 
-import fcntl
 import heapq
 import json
 import os
-import re
+import random
+import signal
+import string
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from contextlib import contextmanager
-import random
-import string
+
+from ipc import send_ipc_request
+from proc import (
+    alive_processes,
+    kill_proc_group,
+    kill_process_tree,
+    pid_matches_cmdline,
+    proc_ppid_map,
+    process_alive,
+    process_starttime,
+    process_tree_pids,
+    record_pid_starttimes,
+    signal_process_tree,
+    terminate_process_group,
+)
+from tasks import (
+    QUEUE_TASK_KEYS,
+    age_label,
+    failed_without_returncode_record,
+    format_duration,
+    is_cpu_task,
+    iso_now,
+    parse_duration,
+    parse_iso,
+    safe_priority,
+    slots_by_gpu,
+    sorted_queue,
+    task_gpu_count,
+    task_gpu_indices,
+    task_gpu_label,
+    task_name,
+    task_requires_exclusive_gpus,
+    task_resources_label,
+    task_retry_label,
+    task_slot_usage,
+    task_timeout_label,
+    task_to_queue_record,
+    used_slots,
+    validate_task_for_launch,
+    warmup_summary,
+)
+
+__version__ = "0.2.0"
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-SCHEDULER_HOME = Path.home() / ".gpu-scheduler"
-QUEUE_DIR      = SCHEDULER_HOME / "queue"
-RUNNING_DIR    = SCHEDULER_HOME / "running"
-DONE_DIR       = SCHEDULER_HOME / "done"
-FAILED_DIR     = SCHEDULER_HOME / "failed"
-LOGS_DIR       = SCHEDULER_HOME / "logs"
-EXIT_CODES_DIR = SCHEDULER_HOME / "exit-codes"
-REQUESTS_DIR   = SCHEDULER_HOME / "requests"
+def _resolve_scheduler_home() -> Path:
+    override = os.environ.get("GPU_SCHEDULER_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".gpu-scheduler"
+
+
+SCHEDULER_HOME      = _resolve_scheduler_home()
+QUEUE_DIR           = SCHEDULER_HOME / "queue"
+RUNNING_DIR         = SCHEDULER_HOME / "running"
+DONE_DIR            = SCHEDULER_HOME / "done"
+FAILED_DIR          = SCHEDULER_HOME / "failed"
+LOGS_DIR            = SCHEDULER_HOME / "logs"
+EXIT_CODES_DIR      = SCHEDULER_HOME / "exit-codes"
+REQUESTS_DIR        = SCHEDULER_HOME / "requests"
 REQUEST_RESULTS_DIR = SCHEDULER_HOME / "request-results"
-LIB_DIR        = SCHEDULER_HOME / "lib"
-CONFIG_FILE    = SCHEDULER_HOME / "config.json"
-PID_FILE       = SCHEDULER_HOME / "dispatcher.pid"
-LOCK_FILE      = SCHEDULER_HOME / "dispatcher.lock"
-DISPATCHER_LOG = SCHEDULER_HOME / "dispatcher.log"
-PAUSED_FILE    = SCHEDULER_HOME / "paused"
+LIB_DIR             = SCHEDULER_HOME / "lib"
+CONFIG_FILE         = SCHEDULER_HOME / "config.json"
+PID_FILE            = SCHEDULER_HOME / "dispatcher.pid"
+LOCK_FILE           = SCHEDULER_HOME / "dispatcher.lock"
+SOCKET_FILE         = SCHEDULER_HOME / "dispatcher.sock"
+DISPATCHER_LOG      = SCHEDULER_HOME / "dispatcher.log"
+PAUSED_FILE         = SCHEDULER_HOME / "paused"
 
 ALL_DIRS = [
     QUEUE_DIR,
@@ -71,6 +122,28 @@ DEFAULT_CONFIG = {
 
 DISPATCHER_STOP_TIMEOUT = 60.0
 
+# ── Atomic file writes ────────────────────────────────────────────────────────
+
+def write_file_atomic(path: Path, text: str) -> Path:
+    """Write *text* to *path* atomically via a same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{suffix}.tmp"
+    try:
+        tmp.write_text(text)
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def ensure_state_dirs() -> None:
+    SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
+    for directory in ALL_DIRS:
+        directory.mkdir(parents=True, exist_ok=True)
+
+
 # ── Task ID ────────────────────────────────────────────────────────────────────
 
 def make_task_id() -> str:
@@ -79,53 +152,19 @@ def make_task_id() -> str:
     suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
     return f"{ts}_{suffix}"
 
-def iso_now() -> str:
-    return datetime.now(tz=timezone.utc).isoformat()
-
-def task_id_from_arg(arg: str) -> str:
-    """Accept either a full task ID or just the random suffix part."""
-    return arg.strip()
-
-# ── Durations ──────────────────────────────────────────────────────────────────
-
-_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms]?)", re.IGNORECASE)
-_DURATION_UNITS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
-
-def parse_duration(text: str) -> float:
-    """Parse '90', '90s', '15m', '2h', '1h30m', '1.5h' → seconds."""
-    text = str(text).strip()
-    if not text:
-        raise ValueError("empty duration")
-    pos = 0
-    total = 0.0
-    for match in _DURATION_RE.finditer(text):
-        if match.start() != pos:
-            break
-        total += float(match.group(1)) * _DURATION_UNITS[match.group(2).lower()]
-        pos = match.end()
-    if pos != len(text) or total <= 0:
-        raise ValueError(f"invalid duration: {text!r} (try 90, 90s, 15m, 2h, 1h30m)")
-    return total
-
-def format_duration(seconds: float) -> str:
-    seconds = int(seconds)
-    if seconds < 60:
-        return f"{seconds}s"
-    if seconds < 3600:
-        return f"{seconds // 60}m" + (f"{seconds % 60}s" if seconds % 60 else "")
-    return f"{seconds // 3600}h" + (f"{(seconds % 3600) // 60}m" if seconds % 3600 else "")
 
 # ── Pause / resume ─────────────────────────────────────────────────────────────
 
 def is_paused() -> bool:
     return PAUSED_FILE.exists()
 
+
 def set_paused(paused: bool) -> None:
     if paused:
-        SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
-        PAUSED_FILE.write_text(iso_now() + "\n")
+        write_file_atomic(PAUSED_FILE, iso_now() + "\n")
     else:
         PAUSED_FILE.unlink(missing_ok=True)
+
 
 # ── Config I/O ─────────────────────────────────────────────────────────────────
 
@@ -137,10 +176,12 @@ def load_config() -> dict:
         )
     with open(CONFIG_FILE) as f:
         cfg = json.load(f)
-    # Merge defaults for any missing keys
+    if not isinstance(cfg, dict):
+        raise ValueError("config.json must contain a JSON object")
     for k, v in DEFAULT_CONFIG.items():
         cfg.setdefault(k, v)
     return cfg
+
 
 def validate_config(cfg: dict) -> dict:
     """Validate and normalize scheduler config values."""
@@ -191,72 +232,98 @@ def validate_config(cfg: dict) -> dict:
     normalized["multi_gpu_drain_sec"] = drain_sec
     return normalized
 
+
 def save_config(cfg: dict) -> None:
     cfg = validate_config(cfg)
-    SCHEDULER_HOME.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f, indent=2)
-        f.write("\n")
+    write_file_atomic(CONFIG_FILE, json.dumps(cfg, indent=2) + "\n")
+
 
 # ── Dispatcher PID ─────────────────────────────────────────────────────────────
 
 def read_dispatcher_pid() -> int | None:
-    """Return the dispatcher's PID if the pidfile exists, else None."""
+    """Return the dispatcher's PID if the pidfile points to a live dispatcher."""
     if not PID_FILE.exists():
         return None
     try:
         pid = int(PID_FILE.read_text().strip())
-        # Verify the process is actually alive
-        os.kill(pid, 0)
+        if not process_alive(pid):
+            return None
         cmdline = Path(f"/proc/{pid}/cmdline")
         if cmdline.exists():
-            try:
-                cmd = cmdline.read_bytes().replace(b"\x00", b" ").decode(errors="ignore")
-                if "dispatcher.py" not in cmd:
-                    return None
-            except Exception:
+            if not pid_matches_cmdline(pid, "dispatcher.py"):
                 return None
         return pid
-    except (ValueError, ProcessLookupError, PermissionError):
+    except (ValueError, OSError):
         return None
+
 
 def is_dispatcher_running() -> bool:
     return read_dispatcher_pid() is not None
+
 
 # ── Task file I/O ──────────────────────────────────────────────────────────────
 
 def write_task(directory: Path, task: dict) -> Path:
     """Write task dict to <directory>/<task_id>.json atomically."""
-    directory.mkdir(parents=True, exist_ok=True)
-    task_id = task["id"]
+    task_id = str(task["id"])
+    if not task_id or "/" in task_id or "\\" in task_id or task_id in {".", ".."}:
+        raise ValueError(f"invalid task id: {task_id!r}")
     path = directory / f"{task_id}.json"
-    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
-    tmp = directory / f".{task_id}.{os.getpid()}.{suffix}.tmp"
-    tmp.write_text(json.dumps(task, indent=2) + "\n")
-    tmp.replace(path)
-    return path
+    return write_file_atomic(path, json.dumps(task, indent=2) + "\n")
+
 
 def read_task(path: Path) -> dict | None:
     """Read and parse a task JSON file; return None on error."""
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
+
 
 def list_tasks(directory: Path) -> list[dict]:
     """Return all valid task dicts in a directory, unsorted."""
     tasks = []
+    if not directory.exists():
+        return tasks
     for p in directory.glob("*.json"):
+        if p.name.startswith("."):
+            continue
         t = read_task(p)
-        if t:
+        if t and isinstance(t.get("id"), str):
             t["_path"] = p
             tasks.append(t)
     return tasks
 
 
+def probe_task_state(task_id: str) -> str:
+    """Check which state dir holds *task_id* without false 'gone' TOCTOU races.
+
+    Returns one of ``'done'``, ``'failed'``, ``'running'``, ``'queue'``, or
+    ``'gone'``. Re-probing once on a miss handles concurrent atomic transitions
+    (``queue -> running`` and ``running -> done/failed``).
+    """
+    for _ in range(2):
+        if (DONE_DIR / f"{task_id}.json").exists():
+            return "done"
+        if (FAILED_DIR / f"{task_id}.json").exists():
+            return "failed"
+        if (RUNNING_DIR / f"{task_id}.json").exists():
+            return "running"
+        if (QUEUE_DIR / f"{task_id}.json").exists():
+            return "queue"
+    return "gone"
+
+
+# Minimum age (ns) a directory's mtime must have before we trust its cached
+# index. Guards against Linux CLOCK_REALTIME_COARSE (1-4 ms ticks) hiding an
+# entry added in the exact same tick as the preceding scan.
+_COARSE_MTIME_GUARD_NS = 50_000_000  # 50 ms
+
+
 class TaskDirCache:
-    """mtime+size-keyed cache of parsed task JSON files.
+    """(mtime_ns, size, ino)-keyed cache of parsed task JSON files.
 
     State dirs like done/ grow without bound; re-parsing every file each poll
     is what made frequent status refreshes expensive. Unchanged files are
@@ -265,13 +332,13 @@ class TaskDirCache:
     """
 
     def __init__(self):
-        self._cache: dict[str, tuple[int, int, dict]] = {}
-        # Finished-task directories are append-mostly.  Cache their lightweight
+        self._cache: dict[str, tuple[int, int, int, dict]] = {}
+        # Finished-task directories are append-mostly. Cache their lightweight
         # directory index so a status refresh does not stat thousands of old
         # records again when nothing has changed.
         self._dir_cache: dict[
             str,
-            tuple[tuple[int, int, int], list[tuple[str, str, int, int]]],
+            tuple[tuple[int, int, int], list[tuple[str, str, int, int, int]]],
         ] = {}
 
     @staticmethod
@@ -287,7 +354,7 @@ class TaskDirCache:
         directory: Path,
         *,
         allow_cached_index: bool,
-    ) -> list[tuple[str, str, int, int]]:
+    ) -> list[tuple[str, str, int, int, int]]:
         directory_key = str(directory)
         signature_before = self._directory_signature(directory)
         cached_dir = self._dir_cache.get(directory_key)
@@ -299,7 +366,7 @@ class TaskDirCache:
         ):
             return cached_dir[1]
 
-        entries: list[tuple[str, str, int, int]] = []
+        entries: list[tuple[str, str, int, int, int]] = []
         seen: set[str] = set()
         prefix = directory_key + os.sep
         try:
@@ -316,31 +383,40 @@ class TaskDirCache:
                 except OSError:
                     continue
                 seen.add(entry.path)
-                entries.append((entry.path, entry.name, st.st_mtime_ns, st.st_size))
+                entries.append((entry.path, entry.name, st.st_mtime_ns, st.st_size, st.st_ino))
 
         # Evict parsed records for files deleted from this directory.
         for key in [k for k in self._cache if k.startswith(prefix) and k not in seen]:
             del self._cache[key]
 
         signature_after = self._directory_signature(directory)
-        if signature_before is not None and signature_before == signature_after:
+        now_ns = time.time_ns()
+        is_racy = (
+            signature_after is None
+            or abs(now_ns - signature_after[0]) < _COARSE_MTIME_GUARD_NS
+        )
+        if (
+            signature_before is not None
+            and signature_before == signature_after
+            and not is_racy
+        ):
             self._dir_cache[directory_key] = (signature_after, entries)
         else:
-            # A writer changed the directory during the scan.  Return this
-            # best-effort view but force the next refresh to rescan it.
+            # Either a writer modified the directory mid-scan, or its mtime is
+            # still inside the coarse filesystem timestamp tick; rescan next time.
             self._dir_cache.pop(directory_key, None)
         return entries
 
-    def _read_entry(self, entry: tuple[str, str, int, int]) -> dict | None:
-        path, _name, mtime_ns, size = entry
+    def _read_entry(self, entry: tuple[str, str, int, int, int]) -> dict | None:
+        path, _name, mtime_ns, size, ino = entry
         cached = self._cache.get(path)
-        if cached and cached[0] == mtime_ns and cached[1] == size:
-            task = cached[2]
+        if cached and cached[0] == mtime_ns and cached[1] == size and cached[2] == ino:
+            task = cached[3]
         else:
             task = read_task(Path(path))
-            if not task or "id" not in task:
+            if not task or not isinstance(task.get("id"), str):
                 return None
-            self._cache[path] = (mtime_ns, size, task)
+            self._cache[path] = (mtime_ns, size, ino, task)
         result = dict(task)
         result["_path"] = Path(path)
         return result
@@ -367,15 +443,15 @@ class TaskDirCache:
         """Return recent append-only records without parsing the whole directory.
 
         Finished records are written when a task ends, so file mtime is a cheap
-        candidate index for the newest records.  Only those candidates are
-        parsed and ordered by the authoritative task timestamp.  The returned
+        candidate index for the newest records. Only those candidates are
+        parsed and ordered by the authoritative task timestamp. The returned
         count always covers every JSON record; IDs are collected only when a
         caller needs dependency resolution.
         """
         entries = self._scan_entries(directory, allow_cached_index=True)
         total = len(entries)
         ids = {
-            name[:-5] for _path, name, _mtime, _size in entries
+            name[:-5] for _path, name, _mtime, _size, _ino in entries
         } if include_ids else set()
 
         if limit is not None:
@@ -389,7 +465,7 @@ class TaskDirCache:
                 )
                 if candidates:
                     # Files completed in the same filesystem timestamp tick
-                    # are common in arrays.  Parse every record tied at the
+                    # are common in arrays. Parse every record tied at the
                     # boundary so embedded end_time remains authoritative.
                     cutoff_mtime = min(item[2] for item in candidates)
                     selected_paths = {item[0] for item in candidates}
@@ -420,30 +496,20 @@ class TaskDirCache:
                 del self._cache[path]
         return tasks, total, ids
 
-def sorted_queue(tasks: list[dict]) -> list[dict]:
-    """Sort tasks FIFO within each priority bucket (lower priority int = runs first).
 
-    Task ID is the final tie-break so ordering stays deterministic when two
-    tasks share an enqueue timestamp (e.g. array siblings).
-    """
-    return sorted(
-        tasks,
-        key=lambda t: (t.get("priority", 0), t.get("enqueue_time", ""), t.get("id", "")),
-    )
-
-def is_cpu_task(task: dict) -> bool:
-    """Return True for tasks explicitly queued to run without a GPU allocation."""
-    return task.get("cpu") is True
-
-def task_ids_in(directory: Path) -> set:
+def task_ids_in(directory: Path) -> set[str]:
     """Fast set of task IDs present in a state dir (filename stems, no JSON parse)."""
-    return {p.stem for p in directory.glob("*.json")}
+    if not directory.exists():
+        return set()
+    return {p.stem for p in directory.glob("*.json") if not p.name.startswith(".")}
 
-def task_ids_in_all_state_dirs() -> set:
-    ids = set()
+
+def task_ids_in_all_state_dirs() -> set[str]:
+    ids: set[str] = set()
     for directory in (QUEUE_DIR, RUNNING_DIR, DONE_DIR, FAILED_DIR):
         ids.update(task_ids_in(directory))
     return ids
+
 
 def resolve_task_id_prefix(task_id: str, directories=None) -> str:
     """Resolve a full task ID or unique prefix across scheduler state directories."""
@@ -455,8 +521,9 @@ def resolve_task_id_prefix(task_id: str, directories=None) -> str:
     matches = sorted(
         p.stem
         for directory in directories
+        if directory.exists()
         for p in directory.glob("*.json")
-        if p.stem.startswith(task_id)
+        if not p.name.startswith(".") and p.stem.startswith(task_id)
     )
     if not matches:
         raise LookupError(f"task not found: {task_id}")
@@ -465,233 +532,19 @@ def resolve_task_id_prefix(task_id: str, directories=None) -> str:
         raise ValueError(f"ambiguous task prefix {task_id!r}: {', '.join(unique)}")
     return unique[0]
 
-# ── Task state actions ────────────────────────────────────────────────────────
 
-QUEUE_TASK_KEYS = (
-    "id",
-    "script",
-    "workdir",
-    "env",
-    "priority",
-    "enqueue_time",
-    "depends_on",
-    "gpu_count",
-    "cpu",
-    "exclusive",
-    "timeout",
-    "max_retries",
-    "attempt",
-    "last_failure",
-)
-
-
-def task_to_queue_record(task: dict, *, fresh_enqueue_time: bool = False) -> dict:
-    """Return only the fields that belong in queue/ for a rerun/requeue."""
-    queued = {k: task[k] for k in QUEUE_TASK_KEYS if k in task}
-    if fresh_enqueue_time or "enqueue_time" not in queued:
-        queued["enqueue_time"] = iso_now()
-    return queued
-
-
-def _cleanup_exit_code(task_id: str) -> None:
-    (EXIT_CODES_DIR / f"{task_id}.rc").unlink(missing_ok=True)
-
-
-def retry_failed_task(task_ref: str) -> tuple[str, dict]:
-    """Move a failed task back to queue/ with a fresh enqueue timestamp."""
-    task_id = resolve_task_id_prefix(task_ref, directories=(FAILED_DIR,))
-    failed_path = FAILED_DIR / f"{task_id}.json"
-    task = read_task(failed_path)
-    if not task:
-        raise LookupError(f"failed task metadata unreadable: {task_id}")
-
-    queue_path = QUEUE_DIR / f"{task_id}.json"
-    if queue_path.exists():
-        raise FileExistsError(f"task already exists in queue: {task_id}")
-
-    queued = task_to_queue_record(task, fresh_enqueue_time=True)
-    write_task(QUEUE_DIR, queued)
-    failed_path.unlink(missing_ok=True)
-    _cleanup_exit_code(task_id)
-    return task_id, queued
-
-
-def set_queued_task_priority(task_ref: str, priority: int) -> tuple[str, int, int]:
-    """Update a queued task's priority, preserving its FIFO enqueue timestamp."""
-    task_id = resolve_task_id_prefix(task_ref, directories=(QUEUE_DIR,))
-    queue_path = QUEUE_DIR / f"{task_id}.json"
-    task = read_task(queue_path)
-    if not task:
-        raise LookupError(f"queued task metadata unreadable: {task_id}")
-
-    old_priority = int(task.get("priority", 0))
-    task = {k: v for k, v in task.items() if not k.startswith("_")}
-    task["priority"] = int(priority)
-    write_task(QUEUE_DIR, task)
-    return task_id, old_priority, int(priority)
-
-
-def _process_alive(pid: int | None) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, ValueError):
-        return False
-    except PermissionError:
-        return True
-    stat = Path(f"/proc/{pid}/stat")
-    if stat.exists():
-        try:
-            after_name = stat.read_text().rsplit(")", 1)[1].strip()
-            if after_name.startswith("Z"):
-                return False
-        except Exception:
-            pass
-    return True
-
-
-def _proc_ppid_map() -> dict[int, int]:
-    """Return a best-effort pid -> parent-pid map from /proc."""
-    by_pid: dict[int, int] = {}
-    proc_dir = Path("/proc")
-    if not proc_dir.exists():
-        return by_pid
-    for entry in proc_dir.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            after_name = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            by_pid[int(entry.name)] = int(after_name[1])
-        except Exception:
-            continue
-    return by_pid
-
-
-def _process_tree_pids(root_pid: int, known_pids: set[int] | None = None) -> set[int]:
-    """Return root_pid and all known descendants visible in /proc."""
-    roots = {int(root_pid)}
-    if known_pids:
-        roots.update(int(pid) for pid in known_pids if pid)
-
-    by_parent: dict[int, list[int]] = {}
-    for pid, ppid in _proc_ppid_map().items():
-        by_parent.setdefault(ppid, []).append(pid)
-
-    tree = set(roots)
-    frontier = list(roots)
-    while frontier:
-        parent = frontier.pop()
-        for child in by_parent.get(parent, []):
-            if child not in tree:
-                tree.add(child)
-                frontier.append(child)
-    return tree
-
-
-def _alive_processes(pids: set[int]) -> set[int]:
-    return {pid for pid in pids if _process_alive(pid)}
-
-
-def _signal_process_tree(root_pid: int, pids: set[int], sig: int) -> None:
-    """Signal a process tree, using process groups created inside that tree too."""
-    current_pid = os.getpid()
-    current_pgid = os.getpgrp()
-
-    pgids: set[int] = set()
-    for pid in pids:
-        if pid == current_pid:
-            continue
-        try:
-            pgid = os.getpgid(pid)
-        except (ProcessLookupError, OSError):
-            continue
-        # The scheduler starts task roots in their own session, so the root
-        # process group is the normal way to catch subprocesses. If a child
-        # created another group where the group leader is still in this tree,
-        # signal that group as well.
-        if pid == root_pid or pgid in pids:
-            pgids.add(pgid)
-
-    for pgid in sorted(pgids):
-        if pgid == current_pgid:
-            continue
-        try:
-            os.killpg(pgid, sig)
-        except (ProcessLookupError, OSError):
-            pass
-
-    for pid in sorted(pids, reverse=True):
-        if pid == current_pid:
-            continue
-        try:
-            os.kill(pid, sig)
-        except (ProcessLookupError, OSError):
-            pass
-
-
-def kill_process_tree(pid: int, *, term_timeout: float = 8.0) -> None:
-    """Terminate a process and descendants, escalating to SIGKILL after timeout."""
-    import signal
-
-    if not pid:
-        return
-
-    known = _process_tree_pids(int(pid))
-    if not _alive_processes(known):
-        return
-
-    _signal_process_tree(int(pid), known, signal.SIGTERM)
-    deadline = time.time() + max(0.0, term_timeout)
-    while time.time() < deadline:
-        known = _process_tree_pids(int(pid), known)
-        alive = _alive_processes(known)
-        if not alive:
-            return
-        _signal_process_tree(int(pid), alive, signal.SIGTERM)
-        time.sleep(0.2)
-
-    known = _process_tree_pids(int(pid), known)
-    alive = _alive_processes(known)
-    if alive:
-        _signal_process_tree(int(pid), alive, signal.SIGKILL)
-        kill_deadline = time.time() + 2.0
-        while time.time() < kill_deadline:
-            known = _process_tree_pids(int(pid), known)
-            if not _alive_processes(known):
-                return
-            time.sleep(0.1)
-
-
-def kill_proc_group(pid: int, *, term_timeout: float = 8.0) -> None:
-    """Backward-compatible wrapper for process-tree termination."""
-    kill_process_tree(pid, term_timeout=term_timeout)
-
-
-# Public aliases so the dispatcher can drive tree termination incrementally
-# (one signalling pass per loop tick) instead of blocking in kill_process_tree.
-process_tree_pids = _process_tree_pids
-signal_process_tree = _signal_process_tree
-alive_processes = _alive_processes
-
-
-def _failed_without_returncode_record(task: dict, note: str = "") -> dict:
-    result = {k: v for k, v in task.items() if not k.startswith("_")}
-    result["end_time"] = iso_now()
-    result.pop("returncode", None)
-    if note:
-        result["failure_note"] = note
-    return result
-
-
-def _resolve_task_file_prefix(task_ref: str, directories) -> tuple[str, Path]:
+def resolve_task_file_prefix(task_ref: str, directories) -> tuple[str, Path]:
     task_ref = task_ref.strip()
     if not task_ref:
         raise ValueError("empty task ID")
 
     matches: list[Path] = []
     for directory in directories:
-        matches.extend(p for p in directory.glob("*.json") if p.stem.startswith(task_ref))
+        if directory.exists():
+            matches.extend(
+                p for p in directory.glob("*.json")
+                if not p.name.startswith(".") and p.stem.startswith(task_ref)
+            )
 
     if not matches:
         raise LookupError(f"task not found: {task_ref}")
@@ -707,14 +560,123 @@ def _resolve_task_file_prefix(task_ref: str, directories) -> tuple[str, Path]:
     raise LookupError(f"task not found: {task_ref}")
 
 
+# ── Task state actions (offline / direct) ─────────────────────────────────────
+
+def cleanup_exit_code(task_id: str) -> None:
+    (EXIT_CODES_DIR / f"{task_id}.rc").unlink(missing_ok=True)
+
+
+def retry_failed_task(task_ref: str) -> tuple[str, dict]:
+    """Move a failed task back to queue/ with a fresh enqueue timestamp and retry budget."""
+    task_id = resolve_task_id_prefix(task_ref, directories=(FAILED_DIR,))
+    failed_path = FAILED_DIR / f"{task_id}.json"
+    task = read_task(failed_path)
+    if not task:
+        raise LookupError(f"failed task metadata unreadable: {task_id}")
+
+    if (QUEUE_DIR / f"{task_id}.json").exists():
+        raise FileExistsError(f"task already exists in queue: {task_id}")
+    if (RUNNING_DIR / f"{task_id}.json").exists():
+        raise FileExistsError(f"task is already running: {task_id}")
+
+    queued = task_to_queue_record(task, fresh_enqueue_time=True, reset_retries=True)
+    write_task(QUEUE_DIR, queued)
+    failed_path.unlink(missing_ok=True)
+    cleanup_exit_code(task_id)
+    return task_id, queued
+
+
+def set_queued_task_priority(task_ref: str, priority: int) -> tuple[str, int, int]:
+    """Update a queued task's priority, preserving its FIFO enqueue timestamp."""
+    task_id = resolve_task_id_prefix(task_ref, directories=(QUEUE_DIR,))
+    queue_path = QUEUE_DIR / f"{task_id}.json"
+    task = read_task(queue_path)
+    if not task:
+        raise LookupError(f"queued task metadata unreadable: {task_id}")
+
+    old_priority = safe_priority(task)
+    task = {k: v for k, v in task.items() if not k.startswith("_")}
+    task["priority"] = int(priority)
+    write_task(QUEUE_DIR, task)
+    return task_id, old_priority, int(priority)
+
+
+def cascade_fail_dependents(
+    seed_ids: set[str] | list[str],
+    *,
+    reason_prefix: str = "dependency deleted",
+) -> list[tuple[str, str]]:
+    """Transitively cascade-fail queued tasks depending on *seed_ids*.
+
+    Iterates to a fixed point so multi-hop chains (A -> B -> C) all fail in
+    one pass. Returns a list of ``(failed_task_id, note)`` pairs.
+    """
+    bad_ids = set(seed_ids)
+    cascaded: list[tuple[str, str]] = []
+    if not bad_ids:
+        return cascaded
+
+    while True:
+        progress = False
+        for task in list_tasks(QUEUE_DIR):
+            deps = task.get("depends_on") or []
+            hit = [d for d in deps if d in bad_ids]
+            if not hit:
+                continue
+            note = f"{reason_prefix}: {', '.join(hit)}"
+            result = {k: v for k, v in task.items() if not k.startswith("_")}
+            result["end_time"] = iso_now()
+            result["returncode"] = -2
+            result["failure_note"] = note
+            write_task(FAILED_DIR, result)
+            task["_path"].unlink(missing_ok=True)
+            tid = task["id"]
+            bad_ids.add(tid)
+            cascaded.append((tid, note))
+            progress = True
+        if not progress:
+            break
+    return cascaded
+
+
+def delete_queued_task_direct(task_ref: str) -> tuple[str, list[tuple[str, str]]]:
+    """Delete a queued task offline and transitively cascade-fail dependents."""
+    task_ref = task_ref.strip()
+    if not task_ref:
+        raise ValueError("empty task ID")
+    matches = [
+        p for p in QUEUE_DIR.glob("*.json")
+        if not p.name.startswith(".") and p.stem.startswith(task_ref)
+    ] if QUEUE_DIR.exists() else []
+    if not matches:
+        running_matches = [
+            p for p in RUNNING_DIR.glob("*.json")
+            if not p.name.startswith(".") and p.stem.startswith(task_ref)
+        ] if RUNNING_DIR.exists() else []
+        if running_matches:
+            raise PermissionError(f"{task_ref}: task is currently RUNNING – cannot delete.")
+        raise LookupError(f"{task_ref}: not found in queue.")
+    if len(matches) > 1:
+        names = ", ".join(sorted(m.stem for m in matches))
+        raise ValueError(f"{task_ref}: ambiguous prefix, matches: {names}")
+
+    path = matches[0]
+    task_id = path.stem
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        raise LookupError(f"{task_ref}: no longer in queue.")
+    cascaded = cascade_fail_dependents({task_id}, reason_prefix="dependency deleted")
+    return task_id, cascaded
+
+
 def kill_task_direct(task_ref: str, *, note: str | None = None) -> tuple[str, str, dict]:
     """Move a queued/running task to failed/ without recording a return code.
 
-    This is intended for use only while the dispatcher is stopped. When it is
-    running, submit a dispatcher request so the action is serialized with the
-    scheduling loop.
+    Intended for use only while the dispatcher is stopped. When it is running,
+    submit a dispatcher action so the mutation is serialized with scheduling.
     """
-    state, path = _resolve_task_file_prefix(task_ref, directories=(RUNNING_DIR, QUEUE_DIR))
+    state, path = resolve_task_file_prefix(task_ref, directories=(RUNNING_DIR, QUEUE_DIR))
     task = read_task(path)
     if not task:
         raise LookupError(f"{state} task metadata unreadable: {path.stem}")
@@ -722,7 +684,7 @@ def kill_task_direct(task_ref: str, *, note: str | None = None) -> tuple[str, st
     if state == RUNNING_DIR.name:
         pid = task.get("pid")
         if pid:
-            kill_process_tree(int(pid))
+            kill_process_tree(int(pid), expected_starttime=task.get("pid_starttime"))
 
     if note is None:
         if state == QUEUE_DIR.name:
@@ -730,19 +692,18 @@ def kill_task_direct(task_ref: str, *, note: str | None = None) -> tuple[str, st
         else:
             note = "killed via gpu-scheduler kill"
 
-    result = _failed_without_returncode_record(task, note=note)
+    result = failed_without_returncode_record(task, note=note)
     write_task(FAILED_DIR, result)
     path.unlink(missing_ok=True)
-    _cleanup_exit_code(task["id"])
+    cleanup_exit_code(task["id"])
     return task["id"], state, result
 
 
 def preempt_running_task_direct(task_ref: str, *, fresh_enqueue_time: bool = True) -> tuple[str, dict]:
     """Kill a recorded running task and move it back to queue/.
 
-    This is intended for use only while the dispatcher is stopped. When it is
-    running, submit a dispatcher request so the action is serialized with the
-    scheduling loop.
+    Intended for use only while the dispatcher is stopped. When it is running,
+    submit a dispatcher action so the mutation is serialized with scheduling.
     """
     task_id = resolve_task_id_prefix(task_ref, directories=(RUNNING_DIR,))
     running_path = RUNNING_DIR / f"{task_id}.json"
@@ -750,23 +711,24 @@ def preempt_running_task_direct(task_ref: str, *, fresh_enqueue_time: bool = Tru
     if not task:
         raise LookupError(f"running task metadata unreadable: {task_id}")
 
-    queue_path = QUEUE_DIR / f"{task_id}.json"
-    if queue_path.exists():
+    if (QUEUE_DIR / f"{task_id}.json").exists():
         raise FileExistsError(f"task already exists in queue: {task_id}")
 
     pid = task.get("pid")
     if pid:
-        kill_proc_group(int(pid))
+        kill_process_tree(int(pid), expected_starttime=task.get("pid_starttime"))
 
     queued = task_to_queue_record(task, fresh_enqueue_time=fresh_enqueue_time)
     write_task(QUEUE_DIR, queued)
     running_path.unlink(missing_ok=True)
-    _cleanup_exit_code(task_id)
+    cleanup_exit_code(task_id)
     return task_id, queued
 
 
+# ── Dispatcher IPC (Unix socket with requests/ fallback) ─────────────────────
+
 def submit_dispatcher_request(action: str, **payload) -> str:
-    """Write a request for the live dispatcher and return the request ID."""
+    """Write a request file for the live dispatcher and return the request ID."""
     request_id = make_task_id()
     request = {
         "id": request_id,
@@ -796,9 +758,9 @@ def write_dispatcher_request_result(
 
 
 def wait_dispatcher_request_result(request_id: str, timeout: float = 10.0) -> dict | None:
-    deadline = time.time() + max(0.0, timeout)
+    deadline = time.monotonic() + max(0.0, timeout)
     result_path = REQUEST_RESULTS_DIR / f"{request_id}.json"
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         result = read_task(result_path)
         if result:
             return result
@@ -815,13 +777,30 @@ def signal_dispatcher() -> bool:
     pid = read_dispatcher_pid()
     if pid is None:
         return False
-    import signal
-
     try:
         os.kill(pid, signal.SIGHUP)
         return True
     except ProcessLookupError:
         return False
+
+
+def dispatcher_action(action: str, *, timeout: float = 15.0, **payload) -> dict | None:
+    """Execute a live dispatcher action via Unix socket IPC, falling back to requests/."""
+    request_payload = {"action": action, "created_at": iso_now(), **payload}
+    status, response = send_ipc_request(SOCKET_FILE, request_payload, timeout=timeout)
+    if status == "ok":
+        return response
+    if status == "timeout":
+        return None
+
+    # Socket unavailable (e.g. long temp path or older dispatcher): fall back to files.
+    request_id = submit_dispatcher_request(action, **payload)
+    signal_dispatcher()
+    result = wait_dispatcher_request_result(request_id, timeout=timeout)
+    if result is not None:
+        cleanup_dispatcher_request_result(request_id)
+    return result
+
 
 # ── ANSI colours for terminal output ──────────────────────────────────────────
 
@@ -833,10 +812,18 @@ YELLOW = "\033[33m"
 CYAN   = "\033[36m"
 GREY   = "\033[90m"
 
+
 def colour(text: str, *codes: str) -> str:
     return "".join(codes) + text + RESET
 
+
 def die(msg: str) -> None:
-    import sys
     print(colour(f"error: {msg}", RED), file=sys.stderr)
     sys.exit(1)
+
+
+# Backwards-compatible private aliases used by tests or older callers
+_process_alive = process_alive
+_cleanup_exit_code = cleanup_exit_code
+_resolve_task_file_prefix = resolve_task_file_prefix
+_failed_without_returncode_record = failed_without_returncode_record
