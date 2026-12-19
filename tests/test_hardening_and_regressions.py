@@ -10,10 +10,14 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
+
+from fake_gpus import install_fake_gpus
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
+import nvidia
 import proc as proc_mod
 import scheduler as sched_mod
 import store as store_mod
@@ -21,6 +25,24 @@ import tasks as tasks_mod
 
 
 class PureUnitRegressionTests(unittest.TestCase):
+    def test_uuid_discovery_uses_explicit_indices_and_checks_each_device(self):
+        rows = "0, GPU-other\n5, [N/A]\n7, GPU-good\n6, GPU-bad\n"
+        log = logging.getLogger("test")
+        with mock.patch("nvidia.subprocess.run") as run, self.assertLogs(log, level="ERROR"):
+            def probe(cmd, **kwargs):
+                if cmd[0] == "nvidia-smi":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=rows)
+                uuid = kwargs["env"]["CUDA_VISIBLE_DEVICES"]
+                return subprocess.CompletedProcess(cmd, 100 if uuid == "GPU-bad" else 0)
+
+            run.side_effect = probe
+            self.assertEqual(nvidia.resolve_gpu_uuids([4, 5, 6, 7], log), {7: "GPU-good"})
+            self.assertEqual(run.call_count, 3)
+
+    def test_cuda_probe_timeout_does_not_enable_gpu(self):
+        with mock.patch("nvidia.subprocess.run", side_effect=subprocess.TimeoutExpired("cuda", 5)):
+            self.assertFalse(nvidia.cuda_uuid_available("GPU-slow"))
+
     def test_format_and_parse_duration_edge_cases(self):
         self.assertEqual(tasks_mod.format_duration(3600), "1h")
         self.assertEqual(tasks_mod.format_duration(3605), "1h")
@@ -133,10 +155,9 @@ class HardeningIntegrationTests(unittest.TestCase):
         self.env["HOME"] = str(self.home)
         self.env.pop("GPU_SCHEDULER_HOME", None)
         self.env.pop("GPU_SCHEDULER_DB", None)
-        self.env["PATH"] = f"{self.fakebin}:{self.env.get('PATH', '')}"
+        install_fake_gpus(self.fakebin, self.env)
         self.env["PYTHONUNBUFFERED"] = "1"
         (self.fakebin / "torch.py").write_text("raise ImportError('torch disabled in tests')\n")
-        self.env["PYTHONPATH"] = str(self.fakebin)
         self.dispatchers: list[subprocess.Popen] = []
 
     def tearDown(self):

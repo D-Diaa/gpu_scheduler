@@ -420,7 +420,7 @@ instant. `q` or Esc exits.
 
 | Variable | Value |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned GPU index/indices (e.g. `"2"` or `"0,1"`), empty for CPU tasks |
+| `CUDA_VISIBLE_DEVICES` | Assigned GPU UUIDs in order, comma-separated, empty for CPU tasks |
 | `GPU_SCHEDULER_TASK_ID` | Full task ID string |
 | `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index (legacy alias), empty for CPU tasks |
 | `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, empty for CPU tasks |
@@ -448,7 +448,7 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
 - Warmup can be disabled entirely by setting `warmup_enabled: false` in
   `config.json` (or `gpu-scheduler init --no-warmup`).
 - When **all slots on a GPU are empty** (fully idle), the dispatcher starts
-  `warmup.py` on it as a subprocess (`CUDA_VISIBLE_DEVICES=<idx>`).
+  `warmup.py` on it as a subprocess (`CUDA_VISIBLE_DEVICES=<UUID>`).
 - Warmup does **not** run on a GPU that has any running tasks, even if free
   slots remain.
 - By default (when `warmup_gb = 0`), `warmup.py` queries currently free VRAM

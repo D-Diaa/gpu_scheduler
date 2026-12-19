@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from fake_gpus import install_fake_gpus
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -41,12 +42,11 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.env["HOME"] = str(self.home)
         self.env.pop("GPU_SCHEDULER_HOME", None)
         self.env.pop("GPU_SCHEDULER_DB", None)
-        self.env["PATH"] = f"{self.fakebin}:{self.env.get('PATH', '')}"
+        install_fake_gpus(self.fakebin, self.env)
         self.env["PYTHONUNBUFFERED"] = "1"
         # Keep test warmups off real GPUs: warmup.py parks itself when torch
         # is unavailable, which still exercises the spawn/SIGTERM lifecycle.
         (self.fakebin / "torch.py").write_text("raise ImportError('torch disabled in tests')\n")
-        self.env["PYTHONPATH"] = str(self.fakebin)
         self.dispatchers: list[subprocess.Popen] = []
 
     def tearDown(self):
@@ -312,6 +312,45 @@ class SchedulerIntegrationTests(unittest.TestCase):
             self.wait_for(lambda task_id=task_id: self.has_task("done", task_id), timeout=4)
         self.stop_dispatcher(d)
 
+    def test_faulted_and_missing_gpus_do_not_hide_later_devices(self):
+        self.write_config(gpu_indices=[5, 6, 7], warmup_enabled=False)
+        (self.home / "gpus.csv").write_text("6, GPU-bad\n7, GPU-good\n")
+        script = self.write_script("gpu.sh", 'echo "$CUDA_VISIBLE_DEVICES" > visible\n')
+        d = self.start_dispatcher()
+        tid = self.run_cli("gpu-enqueue", script).stdout.strip()
+        self.wait_for(lambda: self.has_task("done", tid))
+        self.assertEqual(self.task_json("done", tid)["gpu_indices"], [7])
+        self.assertEqual((self.work / "visible").read_text().strip(), "GPU-good")
+        self.stop_dispatcher(d)
+
+    def test_missing_uuid_keeps_job_queued_until_reload(self):
+        self.write_config(gpu_indices=[7], warmup_enabled=False)
+        script = self.write_script("gpu.sh", 'echo "$CUDA_VISIBLE_DEVICES" > visible\n')
+        tid = self.run_cli("gpu-enqueue", script).stdout.strip()
+        d = self.start_dispatcher()
+        self.wait_for(lambda: "GPU 7: no UUID" in (self.sched / "dispatcher.log").read_text())
+        self.assertTrue(self.has_task("queue", tid))
+        (self.home / "gpus.csv").write_text("7, GPU-recovered\n")
+        self.write_config(gpu_indices=[7], warmup_enabled=False, tasks_per_gpu=2)
+        d.send_signal(signal.SIGHUP)
+        self.wait_for(lambda: self.has_task("done", tid))
+        self.assertEqual((self.work / "visible").read_text().strip(), "GPU-recovered")
+        self.stop_dispatcher(d)
+
+    def test_warmup_uses_validated_uuid(self):
+        self.write_config(gpu_indices=[6, 7])
+        (self.home / "gpus.csv").write_text("6, GPU-bad\n7, GPU-good\n")
+        (self.lib / "warmup.py").write_text(
+            "import os, signal, pathlib\n"
+            "pathlib.Path(os.environ['HOME'], 'warmup.env').write_text(os.environ['CUDA_VISIBLE_DEVICES'])\n"
+            "signal.pause()\n"
+        )
+        d = self.start_dispatcher()
+        self.wait_for(lambda: (self.home / "warmup.env").exists())
+        self.assertEqual((self.home / "warmup.env").read_text(), "GPU-good")
+        self.assertFalse((self.sched / "warmup_6.pid").exists())
+        self.stop_dispatcher(d)
+
     def test_multi_gpu_task_gets_env_and_exclusive_gpus(self):
         self.write_config(tasks_per_gpu=2, gpu_indices=[0, 1])
         multi = self.write_script(
@@ -338,7 +377,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         self.wait_for(lambda: (self.work / "single.started").exists(), timeout=4)
         env_lines = (self.work / "multi.env").read_text().splitlines()
-        self.assertEqual(env_lines, ["cuda=0,1", "indices=0,1", "count=2", "index=0"])
+        self.assertEqual(env_lines, ["cuda=GPU-0000,GPU-0001", "indices=0,1", "count=2", "index=0"])
         self.wait_for(lambda: self.has_task("done", multi_id), timeout=4)
         self.wait_for(lambda: self.has_task("done", single_id), timeout=4)
         self.stop_dispatcher(d)

@@ -300,7 +300,7 @@ def log_detail_lines(snapshot: dict, task_id: str) -> list[str]:
         gpu_value = ",".join(str(idx) for idx in gpu_indices) if gpu_indices else "(assigned at start)"
         first_gpu = str(gpu_indices[0]) if gpu_indices else "(assigned at start)"
     scheduler_env = {
-        "CUDA_VISIBLE_DEVICES": gpu_value,
+        "CUDA_VISIBLE_DEVICES": "(UUIDs not recorded)" if gpu_indices else gpu_value,
         "GPU_SCHEDULER_GPU_COUNT": str(task_gpu_count(task)),
         "GPU_SCHEDULER_GPU_INDEX": first_gpu,
         "GPU_SCHEDULER_GPU_INDICES": gpu_value,

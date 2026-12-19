@@ -539,7 +539,7 @@ class GpuStatusWatchHelperTests(unittest.TestCase):
         running_lines = self.status._log_detail_lines(snapshot, "run_env")
         self.assertIn("state=running", running_lines[0])
         self.assertIn("Workdir: /work", running_lines[1])
-        self.assertIn("CUDA_VISIBLE_DEVICES=3", running_lines[2])
+        self.assertIn("CUDA_VISIBLE_DEVICES=(UUIDs not recorded)", running_lines[2])
         self.assertIn("GPU_SCHEDULER_GPU_COUNT=1", running_lines[2])
         self.assertIn("GPU_SCHEDULER_GPU_INDEX=3", running_lines[2])
         self.assertIn("GPU_SCHEDULER_GPU_INDICES=3", running_lines[2])
