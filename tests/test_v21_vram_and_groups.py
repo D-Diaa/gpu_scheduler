@@ -11,6 +11,8 @@ import time
 import unittest
 from pathlib import Path
 
+from fake_gpus import install_fake_gpus
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 BIN_DIR = REPO_ROOT / "bin"
@@ -237,7 +239,7 @@ class V21IntegrationTests(unittest.TestCase):
         self.env["HOME"] = str(self.home)
         self.env.pop("GPU_SCHEDULER_HOME", None)
         self.env.pop("GPU_SCHEDULER_DB", None)
-        self.env["PATH"] = f"{self.fakebin}:{self.env.get('PATH', '')}"
+        install_fake_gpus(self.fakebin, self.env)
 
     def tearDown(self):
         self.tmp.cleanup()

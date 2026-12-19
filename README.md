@@ -58,7 +58,10 @@ restarts.
 
 - Linux (recommended — `/proc` is used for process-tree termination, zombie detection, and PID-reuse verification) or another Unix-like system with Bash and Python 3.10+.
 - NVIDIA GPUs if you want real GPU scheduling.
-- `nvidia-smi` for the optional free-VRAM readiness check and GPU telemetry.
+- GPU dispatch requires `nvidia-smi` and the CUDA driver (`libcuda.so.1`).
+  On startup and config reload, the dispatcher checks each configured GPU by
+  UUID in a separate process. GPUs without a usable UUID are skipped and logged;
+  running tasks are not interrupted by a failed probe. CPU tasks need neither.
 - PyTorch with CUDA support for warmup. If PyTorch or CUDA is unavailable, the
   warmup worker parks itself and task dispatch still works.
 
@@ -396,7 +399,7 @@ The dispatcher sets:
 
 | Variable | Meaning |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned physical GPU index/indices, or empty for `--cpu` |
+| `CUDA_VISIBLE_DEVICES` | Comma-separated GPU UUIDs in assignment order, or empty for `--cpu` |
 | `GPU_SCHEDULER_TASK_ID` | Full scheduler task ID |
 | `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index, kept for compatibility, or empty for `--cpu` |
 | `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, or empty for `--cpu` |

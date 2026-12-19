@@ -6,8 +6,11 @@ and gpu-status (live GPU utilization/memory display).
 """
 
 import logging
+import os
 import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from proc import proc_ppid_map, process_tree_pids
 
@@ -73,6 +76,66 @@ def parse_nvidia_smi_vram_totals(output: str) -> dict[int, int]:
         if idx is not None and total is not None and total > 0:
             totals[idx] = total
     return totals
+
+
+# A separate interpreter for each UUID keeps CUDA out of the dispatcher and
+# prevents a failed device from hiding healthy devices later in the list.
+_CUDA_PROBE = """
+import ctypes
+import sys
+
+cuda = ctypes.CDLL("libcuda.so.1")
+count = ctypes.c_int()
+rc = cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(count))
+sys.exit(0 if rc == 0 and count.value == 1 else 1)
+"""
+
+
+def cuda_uuid_available(uuid: str) -> bool:
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", _CUDA_PROBE],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": uuid},
+            capture_output=True, timeout=SMI_PROBE_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def resolve_gpu_uuids(indices: list[int], log: logging.Logger) -> dict[int, str]:
+    """Resolve physical indices to CUDA-visible UUIDs, never CUDA ordinals."""
+    if not indices:
+        return {}
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=SMI_PROBE_TIMEOUT, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.error("Cannot resolve GPU UUIDs; GPU dispatch disabled: %s", exc)
+        return {}
+
+    candidates = {}
+    for line in result.stdout.splitlines():
+        fields = [part.strip() for part in line.split(",")]
+        if len(fields) != 2 or not fields[0].isdecimal():
+            continue
+        idx, uuid = int(fields[0]), fields[1]
+        if idx in indices and uuid.startswith("GPU-"):
+            candidates[idx] = uuid
+    for idx in set(indices) - candidates.keys():
+        log.error("GPU %d: no UUID reported by nvidia-smi; skipping.", idx)
+
+    available = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = pool.map(cuda_uuid_available, candidates.values())
+        for (idx, uuid), ok in zip(candidates.items(), results):
+            if ok:
+                available[idx] = uuid
+            else:
+                log.error("GPU %d (%s): CUDA probe failed; skipping.", idx, uuid)
+    return available
 
 
 def query_gpu_vram_totals(gpu_indices: list[int], timeout: float = 2.0) -> dict[int, int]:

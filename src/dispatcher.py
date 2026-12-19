@@ -27,6 +27,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -75,7 +76,7 @@ from common import (
     write_file_atomic,
 )
 from ipc import IpcServer, send_response
-from nvidia import AsyncSmiProbe, MetricsSampler, query_gpu_vram_totals
+from nvidia import AsyncSmiProbe, MetricsSampler, query_gpu_vram_totals, resolve_gpu_uuids
 from scheduler import (
     GPU,
     Allocation,
@@ -180,6 +181,9 @@ class Dispatcher:
             self.store.db_path,
             self.store.journal_mode,
         )
+        self._probe_worker = ThreadPoolExecutor(max_workers=1)
+        self._uuid_probe = None
+        self._gpu_uuids: dict[int, str] = {}
         self._init_gpus()
         self._recover_running_tasks()
 
@@ -230,6 +234,35 @@ class Dispatcher:
                 self.gpus[idx].total_vram_mb = total_mib
                 self.log.info("GPU %d: detected total VRAM %s (%d MiB).", idx, format_vram_mb(total_mib), total_mib)
 
+    def _refresh_gpu_uuids(self) -> None:
+        # Keep configured GPUs for recovery and accounting, but don't start
+        # work on them until the new mapping has been verified.
+        if self._uuid_probe is not None:
+            self._uuid_probe.cancel()
+        self._uuid_probe = self._probe_worker.submit(resolve_gpu_uuids, list(self.gpus), self.log)
+        for launch in list(self.pending_launches):
+            if launch.gpus:
+                self._release_allocation(launch.allocation)
+
+    def _poll_gpu_uuids(self) -> None:
+        if self._uuid_probe is None or not self._uuid_probe.done():
+            return
+        probe, self._uuid_probe = self._uuid_probe, None
+        try:
+            mapping = probe.result()
+        except Exception:
+            self.log.exception("GPU UUID discovery failed; GPU dispatch disabled.")
+            mapping = {}
+        for idx, gpu in self.gpus.items():
+            if gpu.warmup_proc is not None and mapping.get(idx) != self._gpu_uuids.get(idx):
+                self._retire_warmup(gpu)
+        self._gpu_uuids = mapping
+
+    def _eligible_gpus(self) -> dict[int, GPU]:
+        if self._uuid_probe is not None:
+            return {}
+        return {idx: gpu for idx, gpu in self.gpus.items() if idx in self._gpu_uuids}
+
     def _init_gpus(self) -> None:
         indices = self.config["gpu_indices"]
         tpg     = self.config.get("tasks_per_gpu", 1)
@@ -242,6 +275,7 @@ class Dispatcher:
                 total_vram_mb=self._configured_vram_mb(idx),
                 vram_headroom_mb=headroom_mb,
             )
+        self._refresh_gpu_uuids()
         self.log.info(
             "Managing GPUs: %s (tasks_per_gpu=%d).", list(self.gpus.keys()), tpg
         )
@@ -369,6 +403,7 @@ class Dispatcher:
             )
             self._vram_probed_gpus.discard(idx)
 
+        self._refresh_gpu_uuids()
         self.log.info(
             "Config reloaded – GPUs: %s, poll=%.1fs, warmup=%s, tasks_per_gpu=%d.",
             sorted(self.gpus.keys()),
@@ -1474,7 +1509,7 @@ class Dispatcher:
         warmup_script = self._lib_dir / "warmup.py"
         warmup_gb     = self.config.get("warmup_gb", 0.0)
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu.index)
+        env["CUDA_VISIBLE_DEVICES"] = self._gpu_uuids[gpu.index]
 
         cmd = [sys.executable, str(warmup_script)]
         if warmup_gb > 0:
@@ -1583,7 +1618,7 @@ class Dispatcher:
             return
         now = time.monotonic()
         blocked = self._blocked_gpus_from_kills()
-        for gpu in self.gpus.values():
+        for gpu in self._eligible_gpus().values():
             if (
                 gpu.is_idle
                 and gpu.warmup_proc is None
@@ -1741,6 +1776,7 @@ class Dispatcher:
 
     def _select_ready_task_and_gpus(self) -> tuple[dict, list[GPU]] | None:
         blocked_gpus = self._blocked_gpus_from_kills()
+        eligible = self._eligible_gpus()
         drain_after = self.config.get("multi_gpu_drain_sec", 0.0)
         vram_placement = self.config.get("vram_placement", "best-fit")
         while True:
@@ -1779,7 +1815,7 @@ class Dispatcher:
 
                 exclusive = task_requires_exclusive_gpus(task, gpu_count)
                 gpus = find_gpus_for_task(
-                    self.gpus,
+                    eligible,
                     gpu_count,
                     exclusive=exclusive,
                     vram_mb=vram_mb,
@@ -1796,7 +1832,7 @@ class Dispatcher:
                     gpu_count,
                     exclusive=exclusive,
                     vram_mb=vram_mb,
-                    gpus=self.gpus,
+                    gpus=eligible,
                     drain_after=drain_after,
                     draining=draining,
                 )
@@ -1904,12 +1940,11 @@ class Dispatcher:
 
         env = os.environ.copy()
         env.update(extra_env)
-        visible_devices = ",".join(str(idx) for idx in gpu_indices)
         first_gpu = str(gpu_indices[0]) if gpu_indices else ""
-        env["CUDA_VISIBLE_DEVICES"] = visible_devices
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(self._gpu_uuids[idx] for idx in gpu_indices)
         env["GPU_SCHEDULER_TASK_ID"] = task_id
         env["GPU_SCHEDULER_GPU_COUNT"] = str(gpu_count)
-        env["GPU_SCHEDULER_GPU_INDICES"] = visible_devices
+        env["GPU_SCHEDULER_GPU_INDICES"] = ",".join(map(str, gpu_indices))
         env["GPU_SCHEDULER_GPU_INDEX"] = first_gpu
         env["GPU_SCHEDULER_SCRIPT"] = script
         env["GPU_SCHEDULER_EXIT_CODE_FILE"] = str(exit_code_file)
@@ -2108,6 +2143,7 @@ class Dispatcher:
         if self._reload_requested:
             self._apply_reload()
 
+        self._poll_gpu_uuids()
         self._reap_dying_warmups()
         self._check_running_tasks()
         self._check_timeouts()
@@ -2144,13 +2180,15 @@ class Dispatcher:
                     self.log.exception("Unhandled error in dispatcher tick; continuing.")
 
                 in_flight = bool(
-                    self.pending_launches or self.pending_kills or self._dying_warmups
+                    self._uuid_probe is not None or self.pending_launches
+                    or self.pending_kills or self._dying_warmups
                 )
                 poll = FAST_TICK if in_flight else self.config.get("poll_interval", 1.0)
                 self._sleep_interruptible(poll)
 
         finally:
             self.log.info("Shutting down – stopping warmup processes.")
+            self._probe_worker.shutdown(wait=False, cancel_futures=True)
             self._metrics.cancel()
             for gpu in self.gpus.values():
                 gpu.reset_gate()

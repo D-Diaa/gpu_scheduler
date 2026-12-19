@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from fake_gpus import install_fake_gpus
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
@@ -35,10 +37,9 @@ class SqliteV2Tests(unittest.TestCase):
         self.env["HOME"] = str(self.home)
         self.env.pop("GPU_SCHEDULER_HOME", None)
         self.env.pop("GPU_SCHEDULER_DB", None)
-        self.env["PATH"] = f"{self.fakebin}:{self.env.get('PATH', '')}"
+        install_fake_gpus(self.fakebin, self.env)
         self.env["PYTHONUNBUFFERED"] = "1"
         (self.fakebin / "torch.py").write_text("raise ImportError('torch disabled in tests')\n")
-        self.env["PYTHONPATH"] = str(self.fakebin)
         self.dispatchers: list[subprocess.Popen] = []
 
     def tearDown(self):
