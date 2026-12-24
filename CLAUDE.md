@@ -56,7 +56,7 @@ State defaults to `~/.gpu-scheduler` (override with `GPU_SCHEDULER_HOME`; overri
   "warmup_gb":           0.0,        // Warmup target GB; 0 = auto (80% of free GPU VRAM)
   "poll_interval":       1.0,        // seconds between dispatcher loop ticks
   "tasks_per_gpu":       1,          // max concurrent slot tasks per GPU
-  "gpu_ready_free_frac": 0.90,       // required free VRAM before first task on an idle GPU
+  "gpu_ready_free_frac": 0.90,       // required free VRAM before warmup or first task
   "gpu_ready_timeout":   30.0,       // max seconds to wait for warmup memory to release
   "metrics_interval":    10.0,       // seconds between nvidia-smi telemetry samples; 0 disables
   "multi_gpu_drain_sec": 600.0,      // blocked exclusive/VRAM task waits this long before GPUs drain; 0 disables
@@ -420,7 +420,8 @@ instant. `q` or Esc exits.
 
 | Variable | Value |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Assigned GPU UUIDs in order, comma-separated, empty for CPU tasks |
+| `CUDA_VISIBLE_DEVICES` | Numeric CUDA ordinals in assignment order, empty for CPU tasks |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` for GPU tasks and warmups |
 | `GPU_SCHEDULER_TASK_ID` | Full task ID string |
 | `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index (legacy alias), empty for CPU tasks |
 | `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, empty for CPU tasks |
@@ -447,8 +448,11 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
 
 - Warmup can be disabled entirely by setting `warmup_enabled: false` in
   `config.json` (or `gpu-scheduler init --no-warmup`).
-- When **all slots on a GPU are empty** (fully idle), the dispatcher starts
-  `warmup.py` on it as a subprocess (`CUDA_VISIBLE_DEVICES=<UUID>`).
+- When **all slots on a GPU are empty**, the dispatcher checks free VRAM
+  before starting `warmup.py` with `CUDA_VISIBLE_DEVICES=<ordinal>`.
+  It matches CUDA ordinals to physical GPU indices by PCI bus address at
+  startup and on config reload. A failed memory check defers warmup and
+  the first task until a retry.
 - Warmup does **not** run on a GPU that has any running tasks, even if free
   slots remain.
 - By default (when `warmup_gb = 0`), `warmup.py` queries currently free VRAM
@@ -458,8 +462,7 @@ Within the same priority tier, tasks run FIFO (ordered by `enqueue_time`).
 - If `warmup_gb > 0` in config, that fixed GB value is used instead.
 - On OOM the warmup retries with progressively smaller matrices (70 %, 60 %,
   50 %, 40 %, 30 % of the original target).
-- If the warmup process crashes it is automatically restarted on the next
-  dispatcher tick.
+- If the warmup process crashes it restarts after the readiness check.
 - When the first task is assigned to a warming GPU, the dispatcher sends
   `SIGTERM` to the warmup process group and waits up to 8 s for it to exit.
   Multi-GPU tasks do this for every selected GPU before launch.

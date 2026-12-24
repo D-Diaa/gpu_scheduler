@@ -76,7 +76,10 @@ from common import (
     write_file_atomic,
 )
 from ipc import IpcServer, send_response
-from nvidia import AsyncSmiProbe, MetricsSampler, query_gpu_vram_totals, resolve_gpu_uuids
+from nvidia import (
+    CUDA_DEVICE_ORDER, AsyncSmiProbe, MetricsSampler, query_gpu_vram_totals,
+    resolve_gpu_ordinals,
+)
 from scheduler import (
     GPU,
     Allocation,
@@ -182,8 +185,8 @@ class Dispatcher:
             self.store.journal_mode,
         )
         self._probe_worker = ThreadPoolExecutor(max_workers=1)
-        self._uuid_probe = None
-        self._gpu_uuids: dict[int, str] = {}
+        self._ordinal_probe = None
+        self._gpu_ordinals: dict[int, int] = {}
         self._init_gpus()
         self._recover_running_tasks()
 
@@ -234,34 +237,37 @@ class Dispatcher:
                 self.gpus[idx].total_vram_mb = total_mib
                 self.log.info("GPU %d: detected total VRAM %s (%d MiB).", idx, format_vram_mb(total_mib), total_mib)
 
-    def _refresh_gpu_uuids(self) -> None:
+    def _refresh_gpu_ordinals(self) -> None:
         # Keep configured GPUs for recovery and accounting, but don't start
         # work on them until the new mapping has been verified.
-        if self._uuid_probe is not None:
-            self._uuid_probe.cancel()
-        self._uuid_probe = self._probe_worker.submit(resolve_gpu_uuids, list(self.gpus), self.log)
+        if self._ordinal_probe is not None:
+            self._ordinal_probe.cancel()
+        for gpu in self.gpus.values():
+            if gpu.is_idle:
+                gpu.reset_gate()
+        self._ordinal_probe = self._probe_worker.submit(resolve_gpu_ordinals, list(self.gpus), self.log)
         for launch in list(self.pending_launches):
             if launch.gpus:
                 self._release_allocation(launch.allocation)
 
-    def _poll_gpu_uuids(self) -> None:
-        if self._uuid_probe is None or not self._uuid_probe.done():
+    def _poll_gpu_ordinals(self) -> None:
+        if self._ordinal_probe is None or not self._ordinal_probe.done():
             return
-        probe, self._uuid_probe = self._uuid_probe, None
+        probe, self._ordinal_probe = self._ordinal_probe, None
         try:
             mapping = probe.result()
         except Exception:
-            self.log.exception("GPU UUID discovery failed; GPU dispatch disabled.")
+            self.log.exception("CUDA ordinal discovery failed; GPU dispatch disabled.")
             mapping = {}
         for idx, gpu in self.gpus.items():
-            if gpu.warmup_proc is not None and mapping.get(idx) != self._gpu_uuids.get(idx):
+            if gpu.warmup_proc is not None and mapping.get(idx) != self._gpu_ordinals.get(idx):
                 self._retire_warmup(gpu)
-        self._gpu_uuids = mapping
+        self._gpu_ordinals = mapping
 
     def _eligible_gpus(self) -> dict[int, GPU]:
-        if self._uuid_probe is not None:
+        if self._ordinal_probe is not None:
             return {}
-        return {idx: gpu for idx, gpu in self.gpus.items() if idx in self._gpu_uuids}
+        return {idx: gpu for idx, gpu in self.gpus.items() if idx in self._gpu_ordinals}
 
     def _init_gpus(self) -> None:
         indices = self.config["gpu_indices"]
@@ -275,7 +281,7 @@ class Dispatcher:
                 total_vram_mb=self._configured_vram_mb(idx),
                 vram_headroom_mb=headroom_mb,
             )
-        self._refresh_gpu_uuids()
+        self._refresh_gpu_ordinals()
         self.log.info(
             "Managing GPUs: %s (tasks_per_gpu=%d).", list(self.gpus.keys()), tpg
         )
@@ -403,7 +409,7 @@ class Dispatcher:
             )
             self._vram_probed_gpus.discard(idx)
 
-        self._refresh_gpu_uuids()
+        self._refresh_gpu_ordinals()
         self.log.info(
             "Config reloaded – GPUs: %s, poll=%.1fs, warmup=%s, tasks_per_gpu=%d.",
             sorted(self.gpus.keys()),
@@ -1509,7 +1515,8 @@ class Dispatcher:
         warmup_script = self._lib_dir / "warmup.py"
         warmup_gb     = self.config.get("warmup_gb", 0.0)
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = self._gpu_uuids[gpu.index]
+        env["CUDA_DEVICE_ORDER"] = CUDA_DEVICE_ORDER
+        env["CUDA_VISIBLE_DEVICES"] = str(self._gpu_ordinals[gpu.index])
 
         cmd = [sys.executable, str(warmup_script)]
         if warmup_gb > 0:
@@ -1624,7 +1631,10 @@ class Dispatcher:
                 and gpu.warmup_proc is None
                 and now >= gpu.cooldown_until
                 and gpu.index not in blocked
+                and self._advance_gpu_gate(gpu) == "ready"
             ):
+                # A task must get a fresh reading after this warmup stops.
+                gpu.reset_gate()
                 self._start_warmup(gpu)
 
     # ── GPU readiness gate ────────────────────────────────────────────────────
@@ -1668,8 +1678,10 @@ class Dispatcher:
         gpu.mem_probe_next = now + SMI_PROBE_INTERVAL
 
         if frac is None:
-            gpu.gate_passed = True
-            return "ready"
+            self.log.warning("GPU %d: free memory unavailable, deferring launch.", gpu.index)
+            gpu.reset_gate()
+            gpu.cooldown_until = now + GATE_COOLDOWN
+            return "timeout"
         if frac >= frac_required:
             gpu.gate_passed = True
             return "ready"
@@ -1941,7 +1953,9 @@ class Dispatcher:
         env = os.environ.copy()
         env.update(extra_env)
         first_gpu = str(gpu_indices[0]) if gpu_indices else ""
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(self._gpu_uuids[idx] for idx in gpu_indices)
+        if gpu_indices:
+            env["CUDA_DEVICE_ORDER"] = CUDA_DEVICE_ORDER
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(self._gpu_ordinals[idx]) for idx in gpu_indices)
         env["GPU_SCHEDULER_TASK_ID"] = task_id
         env["GPU_SCHEDULER_GPU_COUNT"] = str(gpu_count)
         env["GPU_SCHEDULER_GPU_INDICES"] = ",".join(map(str, gpu_indices))
@@ -2143,7 +2157,7 @@ class Dispatcher:
         if self._reload_requested:
             self._apply_reload()
 
-        self._poll_gpu_uuids()
+        self._poll_gpu_ordinals()
         self._reap_dying_warmups()
         self._check_running_tasks()
         self._check_timeouts()
@@ -2180,7 +2194,7 @@ class Dispatcher:
                     self.log.exception("Unhandled error in dispatcher tick; continuing.")
 
                 in_flight = bool(
-                    self._uuid_probe is not None or self.pending_launches
+                    self._ordinal_probe is not None or self.pending_launches
                     or self.pending_kills or self._dying_warmups
                 )
                 poll = FAST_TICK if in_flight else self.config.get("poll_interval", 1.0)

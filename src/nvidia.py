@@ -7,10 +7,10 @@ and gpu-status (live GPU utilization/memory display).
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from proc import proc_ppid_map, process_tree_pids
 
@@ -78,64 +78,86 @@ def parse_nvidia_smi_vram_totals(output: str) -> dict[int, int]:
     return totals
 
 
-# A separate interpreter for each UUID keeps CUDA out of the dispatcher and
-# prevents a failed device from hiding healthy devices later in the list.
+# Initialize the driver once in a disposable process. Enumerate the full CUDA
+# list: a faulted board may be absent, shifting every later ordinal.
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 _CUDA_PROBE = """
-import ctypes
+import ctypes as ct
 import sys
 
-cuda = ctypes.CDLL("libcuda.so.1")
-count = ctypes.c_int()
-rc = cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(count))
-sys.exit(0 if rc == 0 and count.value == 1 else 1)
+cuda = ct.CDLL("libcuda.so.1")
+count = ct.c_int()
+if cuda.cuInit(0) or cuda.cuDeviceGetCount(ct.byref(count)):
+    sys.exit(1)
+for ordinal in range(count.value):
+    device = ct.c_int()
+    bus = ct.create_string_buffer(64)
+    if cuda.cuDeviceGet(ct.byref(device), ordinal):
+        continue
+    if cuda.cuDeviceGetPCIBusId(bus, len(bus), device):
+        continue
+    print(ordinal, bus.value.decode("ascii"), sep=",")
 """
 
 
-def cuda_uuid_available(uuid: str) -> bool:
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", _CUDA_PROBE],
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": uuid},
-            capture_output=True, timeout=SMI_PROBE_TIMEOUT,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0
+def _pci_devices(output: str) -> dict[int, str]:
+    """Normalize 4/8-digit PCI domains and discard ambiguous identities."""
+    devices = {}
+    seen_indices = set()
+    seen_buses = set()
+    duplicate_buses = set()
+    for line in output.splitlines():
+        index, _, address = line.partition(",")
+        if not index.strip().isdecimal():
+            continue
+        idx = int(index)
+        match = re.fullmatch(r"([0-9a-f]{4}|[0-9a-f]{8})(:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])",
+                             address.strip().lower())
+        if not match:
+            continue
+        bus = f"{int(match[1], 16):04x}{match[2]}"
+        if bus in seen_buses:
+            duplicate_buses.add(bus)
+        seen_buses.add(bus)
+        if idx in seen_indices:
+            devices.pop(idx, None)
+        else:
+            devices[idx] = bus
+            seen_indices.add(idx)
+    return {idx: bus for idx, bus in devices.items() if bus not in duplicate_buses}
 
 
-def resolve_gpu_uuids(indices: list[int], log: logging.Logger) -> dict[int, str]:
-    """Resolve physical indices to CUDA-visible UUIDs, never CUDA ordinals."""
+def resolve_gpu_ordinals(indices: list[int], log: logging.Logger) -> dict[int, int]:
+    """Join physical nvidia-smi indices to numeric CUDA ordinals by PCI address."""
     if not indices:
         return {}
+    env = os.environ.copy()
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env["CUDA_DEVICE_ORDER"] = CUDA_DEVICE_ORDER
     try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+        smi = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=SMI_PROBE_TIMEOUT, check=True,
         )
+        probe = subprocess.run(
+            [sys.executable, "-c", _CUDA_PROBE], env=env, capture_output=True,
+            text=True, timeout=SMI_PROBE_TIMEOUT, check=True,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
-        log.error("Cannot resolve GPU UUIDs; GPU dispatch disabled: %s", exc)
+        log.error("Cannot map CUDA ordinals, GPU dispatch disabled: %s", exc)
         return {}
 
-    candidates = {}
-    for line in result.stdout.splitlines():
-        fields = [part.strip() for part in line.split(",")]
-        if len(fields) != 2 or not fields[0].isdecimal():
+    physical = _pci_devices(smi.stdout)
+    ordinals = {bus: ordinal for ordinal, bus in _pci_devices(probe.stdout).items()}
+    mapping = {}
+    for idx in indices:
+        bus = physical.get(idx)
+        if bus not in ordinals:
+            log.error("GPU %d: no unique CUDA device for PCI address %s, skipping.", idx, bus)
             continue
-        idx, uuid = int(fields[0]), fields[1]
-        if idx in indices and uuid.startswith("GPU-"):
-            candidates[idx] = uuid
-    for idx in set(indices) - candidates.keys():
-        log.error("GPU %d: no UUID reported by nvidia-smi; skipping.", idx)
-
-    available = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = pool.map(cuda_uuid_available, candidates.values())
-        for (idx, uuid), ok in zip(candidates.items(), results):
-            if ok:
-                available[idx] = uuid
-            else:
-                log.error("GPU %d (%s): CUDA probe failed; skipping.", idx, uuid)
-    return available
+        mapping[idx] = ordinals[bus]
+        log.info("GPU %d (%s): CUDA ordinal %d.", idx, bus, mapping[idx])
+    return mapping
 
 
 def query_gpu_vram_totals(gpu_indices: list[int], timeout: float = 2.0) -> dict[int, int]:
@@ -327,7 +349,7 @@ class AsyncSmiProbe:
         self.proc = None
 
     def result(self) -> tuple[bool, float | None]:
-        """Return ``(finished, free_fraction)``. ``None`` means unavailable (do not gate)."""
+        """Return ``(finished, free_fraction)``. ``None`` means unavailable."""
         if self.proc is None:
             return True, None
         if self.proc.poll() is None:
@@ -344,7 +366,7 @@ class AsyncSmiProbe:
         try:
             free_s, total_s = out.strip().splitlines()[0].split(",")
             free, total = float(free_s), float(total_s)
-            return True, (free / total) if total > 0 else None
+            return True, (free / total) if 0 <= free <= total and total > 0 else None
         except Exception:
             return True, None
 

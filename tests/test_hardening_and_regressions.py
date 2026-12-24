@@ -25,23 +25,28 @@ import tasks as tasks_mod
 
 
 class PureUnitRegressionTests(unittest.TestCase):
-    def test_uuid_discovery_uses_explicit_indices_and_checks_each_device(self):
-        rows = "0, GPU-other\n5, [N/A]\n7, GPU-good\n6, GPU-bad\n"
+    def test_ordinal_discovery_matches_pci_addresses_across_domains(self):
+        smi = "7, 00000000:CB:00.0\n6, 00000000:C8:00.0\n5, [N/A]\n0, 00000001:CB:00.0\n"
+        cuda = "0,0001:cb:00.0\n6,0000:cb:00.0\n"
         log = logging.getLogger("test")
         with mock.patch("nvidia.subprocess.run") as run, self.assertLogs(log, level="ERROR"):
-            def probe(cmd, **kwargs):
-                if cmd[0] == "nvidia-smi":
-                    return subprocess.CompletedProcess(cmd, 0, stdout=rows)
-                uuid = kwargs["env"]["CUDA_VISIBLE_DEVICES"]
-                return subprocess.CompletedProcess(cmd, 100 if uuid == "GPU-bad" else 0)
+            run.side_effect = [mock.Mock(stdout=smi), mock.Mock(stdout=cuda)]
+            self.assertEqual(nvidia.resolve_gpu_ordinals([0, 4, 5, 6, 7], log), {0: 0, 7: 6})
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
+            self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
 
-            run.side_effect = probe
-            self.assertEqual(nvidia.resolve_gpu_uuids([4, 5, 6, 7], log), {7: "GPU-good"})
-            self.assertEqual(run.call_count, 3)
+    def test_ambiguous_pci_matches_are_excluded(self):
+        rows = ("1,0000:aa:00.0\n2,00000000:AA:00.0\n3,0000:bb:00.0\n"
+                "3,0000:cc:00.0\n4,garbage\n5,0000:dd:00.0\n")
+        self.assertEqual(nvidia._pci_devices(rows), {5: "0000:dd:00.0"})
 
-    def test_cuda_probe_timeout_does_not_enable_gpu(self):
-        with mock.patch("nvidia.subprocess.run", side_effect=subprocess.TimeoutExpired("cuda", 5)):
-            self.assertFalse(nvidia.cuda_uuid_available("GPU-slow"))
+    def test_cuda_probe_failure_does_not_enable_gpu(self):
+        log = logging.getLogger("test")
+        for error in (subprocess.TimeoutExpired("cuda", 5), subprocess.CalledProcessError(1, "cuda")):
+            with mock.patch("nvidia.subprocess.run") as run, self.assertLogs(log, level="ERROR"):
+                run.side_effect = [mock.Mock(stdout="0,0000:01:00.0"), error]
+                self.assertEqual(nvidia.resolve_gpu_ordinals([0], log), {})
 
     def test_format_and_parse_duration_edge_cases(self):
         self.assertEqual(tasks_mod.format_duration(3600), "1h")
