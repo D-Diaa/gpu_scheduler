@@ -59,9 +59,10 @@ restarts.
 - Linux (recommended — `/proc` is used for process-tree termination, zombie detection, and PID-reuse verification) or another Unix-like system with Bash and Python 3.10+.
 - NVIDIA GPUs if you want real GPU scheduling.
 - GPU dispatch requires `nvidia-smi` and the CUDA driver (`libcuda.so.1`).
-  On startup and config reload, the dispatcher checks each configured GPU by
-  UUID in a separate process. GPUs without a usable UUID are skipped and logged;
-  running tasks are not interrupted by a failed probe. CPU tasks need neither.
+  On startup and config reload, a separate process enumerates CUDA devices.
+  The dispatcher matches PCI bus addresses against physical indices from
+  `nvidia-smi`. It logs and skips missing or ambiguous matches. Running tasks
+  continue through a failed probe. CPU tasks need neither tool.
 - PyTorch with CUDA support for warmup. If PyTorch or CUDA is unavailable, the
   warmup worker parks itself and task dispatch still works.
 
@@ -399,7 +400,8 @@ The dispatcher sets:
 
 | Variable | Meaning |
 |---|---|
-| `CUDA_VISIBLE_DEVICES` | Comma-separated GPU UUIDs in assignment order, or empty for `--cpu` |
+| `CUDA_VISIBLE_DEVICES` | Comma-separated numeric CUDA ordinals in assignment order, or empty for `--cpu` |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` for GPU tasks, matching discovery and warmups |
 | `GPU_SCHEDULER_TASK_ID` | Full scheduler task ID |
 | `GPU_SCHEDULER_GPU_INDEX` | First assigned physical GPU index, kept for compatibility, or empty for `--cpu` |
 | `GPU_SCHEDULER_GPU_INDICES` | Comma-separated assigned physical GPU indices, or empty for `--cpu` |
@@ -410,6 +412,12 @@ The dispatcher sets:
 
 Inside CUDA frameworks, assigned GPUs are usually visible as local devices
 `0..N-1` because `CUDA_VISIBLE_DEVICES` remaps the selected physical GPUs.
+For example, if CUDA skips a failed board at index 6, physical GPU 7 may
+have CUDA ordinal 6. In this case the scheduler sets `CUDA_VISIBLE_DEVICES=6`
+and `GPU_SCHEDULER_GPU_INDICES=7`. Use the latter for physical NVML queries.
+Libraries that use CUDA ordinals directly as NVML indices can report metadata
+for a different board. Keep both CUDA environment variables intact in task scripts.
+Restart the dispatcher or reload a changed config after device topology changes.
 
 ## Configuration
 
@@ -439,7 +447,7 @@ Fields:
 | `warmup_gb` | Fixed warmup allocation target in GB; `0` means 80% of free VRAM |
 | `poll_interval` | Dispatcher loop sleep in seconds |
 | `tasks_per_gpu` | Number of concurrent task slots per GPU |
-| `gpu_ready_free_frac` | Required free VRAM fraction before first task on an idle GPU; `0` disables |
+| `gpu_ready_free_frac` | Required free VRAM fraction before warmup or the first task on an idle GPU. Set to `0` to disable |
 | `gpu_ready_timeout` | Max seconds to wait for free VRAM before deferring dispatch |
 | `metrics_interval` | Seconds between `nvidia-smi` telemetry samples recorded on completed tasks; `0` disables |
 | `multi_gpu_drain_sec` | Seconds a blocked whole-GPU task waits before GPUs are drained for it; `0` disables anti-starvation draining |
@@ -482,7 +490,9 @@ when set):
 
 ## Warmup Behavior
 
-When all slots on a GPU are idle, the dispatcher starts `warmup.py` on that GPU.
+When all slots on a GPU are idle, the dispatcher checks the configured free
+memory threshold before starting `warmup.py`. With the check enabled, a failed
+memory query defers both warmups and new tasks on idle GPUs until a retry.
 By default, warmup allocates approximately 80% of currently free VRAM and runs a
 repeated float16 matrix multiply. This helps keep clocks and temperature up
 between jobs.

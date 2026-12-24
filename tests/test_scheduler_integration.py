@@ -202,7 +202,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.stop_dispatcher(d2)
 
     def test_second_slot_dispatch_does_not_wait_for_full_free_vram(self):
-        self.write_config(tasks_per_gpu=2, ready_free_frac=0.9, ready_timeout=0.2)
+        self.write_config(tasks_per_gpu=2, ready_free_frac=0.9, ready_timeout=0.2, warmup_enabled=False)
         counter = self.home / "nvidia-smi.count"
         fake_smi = self.fakebin / "nvidia-smi"
         fake_smi.write_text(
@@ -314,32 +314,32 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
     def test_faulted_and_missing_gpus_do_not_hide_later_devices(self):
         self.write_config(gpu_indices=[5, 6, 7], warmup_enabled=False)
-        (self.home / "gpus.csv").write_text("6, GPU-bad\n7, GPU-good\n")
+        (self.home / "gpus.csv").write_text("6, 00000000:06:00.0\n7, 00000000:07:00.0\n")
         script = self.write_script("gpu.sh", 'echo "$CUDA_VISIBLE_DEVICES" > visible\n')
         d = self.start_dispatcher()
         tid = self.run_cli("gpu-enqueue", script).stdout.strip()
         self.wait_for(lambda: self.has_task("done", tid))
         self.assertEqual(self.task_json("done", tid)["gpu_indices"], [7])
-        self.assertEqual((self.work / "visible").read_text().strip(), "GPU-good")
+        self.assertEqual((self.work / "visible").read_text().strip(), "6")
         self.stop_dispatcher(d)
 
-    def test_missing_uuid_keeps_job_queued_until_reload(self):
+    def test_missing_pci_match_keeps_job_queued_until_reload(self):
         self.write_config(gpu_indices=[7], warmup_enabled=False)
         script = self.write_script("gpu.sh", 'echo "$CUDA_VISIBLE_DEVICES" > visible\n')
         tid = self.run_cli("gpu-enqueue", script).stdout.strip()
         d = self.start_dispatcher()
-        self.wait_for(lambda: "GPU 7: no UUID" in (self.sched / "dispatcher.log").read_text())
+        self.wait_for(lambda: "GPU 7: no unique CUDA device" in (self.sched / "dispatcher.log").read_text())
         self.assertTrue(self.has_task("queue", tid))
-        (self.home / "gpus.csv").write_text("7, GPU-recovered\n")
+        (self.home / "gpus.csv").write_text("7, 00000000:07:00.0\n")
         self.write_config(gpu_indices=[7], warmup_enabled=False, tasks_per_gpu=2)
         d.send_signal(signal.SIGHUP)
         self.wait_for(lambda: self.has_task("done", tid))
-        self.assertEqual((self.work / "visible").read_text().strip(), "GPU-recovered")
+        self.assertEqual((self.work / "visible").read_text().strip(), "6")
         self.stop_dispatcher(d)
 
-    def test_warmup_uses_validated_uuid(self):
+    def test_warmup_uses_validated_ordinal(self):
         self.write_config(gpu_indices=[6, 7])
-        (self.home / "gpus.csv").write_text("6, GPU-bad\n7, GPU-good\n")
+        (self.home / "gpus.csv").write_text("6, 00000000:06:00.0\n7, 00000000:07:00.0\n")
         (self.lib / "warmup.py").write_text(
             "import os, signal, pathlib\n"
             "pathlib.Path(os.environ['HOME'], 'warmup.env').write_text(os.environ['CUDA_VISIBLE_DEVICES'])\n"
@@ -347,12 +347,47 @@ class SchedulerIntegrationTests(unittest.TestCase):
         )
         d = self.start_dispatcher()
         self.wait_for(lambda: (self.home / "warmup.env").exists())
-        self.assertEqual((self.home / "warmup.env").read_text(), "GPU-good")
+        self.assertEqual((self.home / "warmup.env").read_text(), "6")
         self.assertFalse((self.sched / "warmup_6.pid").exists())
         self.stop_dispatcher(d)
 
+    def test_warmup_waits_for_memory_and_task_rechecks_after_warmup(self):
+        self.write_config(ready_free_frac=0.9, ready_timeout=10)
+        memory = self.home / "memory"
+        memory.write_text("100, 1000")
+        smi = self.fakebin / "nvidia-smi"
+        smi.write_text('#!/bin/bash\ncat "$HOME/memory"\n')
+        smi.chmod(0o755)
+        pidfile = self.sched / "warmup_0.pid"
+        log = self.sched / "dispatcher.log"
+        d = self.start_dispatcher()
+        self.wait_for(lambda: "waiting for memory" in log.read_text())
+        self.assertFalse(pidfile.exists())
+        memory.write_text("950, 1000")
+        self.wait_for(pidfile.exists)
+        memory.write_text("100, 1000")
+        script = self.write_script("gated.sh", "true\n")
+        tid = self.run_cli("gpu-enqueue", script).stdout.strip()
+        self.wait_for(lambda: log.read_text().count("waiting for memory") >= 2)
+        self.assertTrue(self.has_task("queue", tid))
+        self.assertFalse(pidfile.exists())
+        memory.write_text("950, 1000")
+        self.wait_for(lambda: self.has_task("done", tid))
+        self.stop_dispatcher(d)
+
+    def test_failed_memory_probe_does_not_start_warmup(self):
+        self.write_config(ready_free_frac=0.9)
+        smi = self.fakebin / "nvidia-smi"
+        smi.write_text("#!/bin/bash\nexit 1\n")
+        smi.chmod(0o755)
+        d = self.start_dispatcher()
+        self.wait_for(lambda: "free memory unavailable" in (self.sched / "dispatcher.log").read_text())
+        self.assertFalse((self.sched / "warmup_0.pid").exists())
+        self.stop_dispatcher(d)
+
     def test_multi_gpu_task_gets_env_and_exclusive_gpus(self):
-        self.write_config(tasks_per_gpu=2, gpu_indices=[0, 1])
+        self.write_config(tasks_per_gpu=2, gpu_indices=[0, 7])
+        (self.home / "gpus.csv").write_text("0, 0000:00:00.0\n7, 0000:07:00.0\n")
         multi = self.write_script(
             "multi_env.sh",
             'printf "cuda=%s\\nindices=%s\\ncount=%s\\nindex=%s\\n" '
@@ -367,7 +402,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.wait_for(lambda: self.has_task("running", multi_id))
         running = self.task_json("running", multi_id)
         self.assertEqual(running["gpu_count"], 2)
-        self.assertEqual(running["gpu_indices"], [0, 1])
+        self.assertEqual(running["gpu_indices"], [0, 7])
         self.assertEqual(running["gpu_index"], 0)
 
         single_id = self.run_cli("gpu-enqueue", single).stdout.strip()
@@ -377,7 +412,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         self.wait_for(lambda: (self.work / "single.started").exists(), timeout=4)
         env_lines = (self.work / "multi.env").read_text().splitlines()
-        self.assertEqual(env_lines, ["cuda=GPU-0000,GPU-0001", "indices=0,1", "count=2", "index=0"])
+        self.assertEqual(env_lines, ["cuda=0,6", "indices=0,7", "count=2", "index=0"])
         self.wait_for(lambda: self.has_task("done", multi_id), timeout=4)
         self.wait_for(lambda: self.has_task("done", single_id), timeout=4)
         self.stop_dispatcher(d)
